@@ -23,6 +23,9 @@ type cacheSlot struct {
 	cost      time.Duration
 	costKnown bool
 	keep      float64
+	// persist is set when the conversation's request allowed its prompt
+	// to be kept (inference ExecutionCacheScope's mayPersist).
+	persist bool
 }
 
 // cacheSlots belongs to one engine launch. In-flight requests keep their slot
@@ -164,6 +167,46 @@ func (s *cacheSlots) takeLocked(chosen int, scope, partition string, matching bo
 	return lease
 }
 
+// setPersist records whether the conversation lease holds may be kept on
+// disk; it applies only while that lease still holds the slot.
+func (s *cacheSlots) setPersist(lease *cacheSlotLease, persist bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if slot := &s.slots[lease.id]; slot.busy {
+		slot.persist = persist
+	}
+}
+
+// heldConversation is one resident conversation a stopping engine saves.
+type heldConversation struct {
+	id               int
+	scope, partition string
+}
+
+// persisted are the idle slots holding a conversation that may be kept.
+// forgetPersisted keeps every conversation the engine holds now from being
+// saved: Clear removed what was saved, and a running request keeps its
+// context without being saved later.
+func (s *cacheSlots) forgetPersisted() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.slots {
+		s.slots[i].persist = false
+	}
+}
+
+func (s *cacheSlots) persisted() []heldConversation {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []heldConversation
+	for i, slot := range s.slots {
+		if slot.occupied && !slot.busy && slot.persist && slot.scope != "" && slot.partition != "" {
+			out = append(out, heldConversation{id: i, scope: slot.scope, partition: slot.partition})
+		}
+	}
+	return out
+}
+
 // errSlotHeld is a title request on an engine whose resident slots all hold
 // a conversation or are its only slot; running it would evict that
 // conversation's prompt cache. The guard moves it to another model
@@ -254,7 +297,9 @@ func (h *Host) prepareScopedCacheRequest(ctx context.Context, host, path string,
 	var slots *cacheSlots
 	var settings requestSettings
 	var reserve answerReserve
+	var prompts *enginePrompts
 	if p != nil {
+		prompts = p.prompts
 		slots = p.cacheSlots
 		reserve = p.answerReserve
 		if len(uses) != 0 {
@@ -291,6 +336,14 @@ func (h *Host) prepareScopedCacheRequest(ctx context.Context, host, path string,
 	}
 	if err != nil {
 		return nil, nil, err
+	}
+	// A conversation's request that takes a slot not holding it first gets
+	// back what the persisted prompt cache kept of it.
+	if _, _, persist := inference.ExecutionCacheScope(ctx); scope != "" && partition != "" && (len(uses) == 0 || uses[0] != wire.ChatUseTitle) {
+		slots.setPersist(lease, persist)
+		if persist && !lease.reused && prompts != nil {
+			h.restorePrompt(ctx, "http://"+host, prompts, lease.id, prompts.key("conversation", partition, scope, ""))
+		}
 	}
 	var once sync.Once
 	release := func(complete bool) {

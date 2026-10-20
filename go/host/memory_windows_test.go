@@ -138,7 +138,7 @@ func TestAMemoryBindingReachesOneEngine(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, m := range []bridge.ObjectBinding{regionMemory, packedMemory} {
-		if m.Kind != bridge.BindMemory || m.Digest != digest || m.Length != int64(len(data)) || m.Handle == 0 || len(m.ChunkDigests) != 1 || m.From == nil {
+		if m.Kind != bridge.BindMemory || m.Digest != digest || m.Length != int64(len(data)) || m.Handle == 0 || len(m.ChunkDigests) != 1 || !m.Proven || m.From == nil {
 			t.Fatalf("memory binding %+v", m)
 		}
 	}

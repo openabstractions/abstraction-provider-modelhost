@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -18,12 +19,14 @@ import (
 	"github.com/openabstractions/abstraction-provider-kit/go/enginehttp"
 	"github.com/openabstractions/abstraction-provider-kit/go/enginelaunch"
 	"github.com/openabstractions/abstraction-provider-kit/go/engineproc"
+	"github.com/openabstractions/abstraction-provider-kit/go/modelpack"
 	"github.com/openabstractions/abstraction-provider-kit/go/refusal"
 	"github.com/openabstractions/abstraction-provider-kit/go/sdcpp"
 	bridge "github.com/openabstractions/abstraction-provider-modelbridge/go/bridge"
 	res "github.com/openabstractions/abstraction-resource/go/client"
 	"github.com/openabstractions/abstraction-resource/go/gpufault"
 	"github.com/openabstractions/abstraction-resource/go/holder"
+	digest "github.com/openabstractions/abstraction-storage/go/digest"
 )
 
 const (
@@ -102,7 +105,24 @@ type Options struct {
 	// ContextChoice, when set, answers the person's per-conversation context
 	// for a model family, and zero for Automatic. It is read at each load.
 	ContextChoice func(context.Context, string) int64
+	// Packages, when set, is OA's model store (provider kit INF-MP17). The
+	// pinned engine reads a model by path, so each load of a model with a
+	// content pin is recorded in its catalogue as read by path: its plain
+	// file stays and no package of it is built (INF-MP16).
+	Packages *modelpack.Loader
+	// KeyWrap, when set, wraps the persisted prompt cache's data keys
+	// (modelhostd serve --key-wrap). Nil keeps no persisted prompt cache.
+	KeyWrap KeyWrapper
+	// PromptCache is the account's private, no-backup folder of persisted
+	// prompt cache envelopes, and PromptCacheMax its bound in bytes
+	// (ruling 14's prompt_cache_max_use; zero is DefaultPromptCacheMax).
+	// Both PromptCache and KeyWrap keep a persisted prompt cache.
+	PromptCache    string
+	PromptCacheMax int64
 }
+
+// DefaultPromptCacheMax is ruling 14's default prompt_cache_max_use.
+const DefaultPromptCacheMax = 4 << 30
 
 const DefaultResource = "card:0"
 const (
@@ -129,6 +149,8 @@ type Host struct {
 	bases        map[string]string
 	hosts        map[string]string
 	resources    *holder.Holder
+	// notes are the leases the holder granted, by model name.
+	notes *grantNotes
 	// engines holds each running engine by the host name of its base
 	// (MODELHOST-L7, MODELHOST-L8).
 	engineMu sync.Mutex
@@ -151,10 +173,9 @@ type Host struct {
 	// afterFailedCheck, set by tests only, runs between a failed running
 	// socket check and the stop it leads to.
 	afterFailedCheck func()
-	// recheckEvery and userIdle, set by tests only, replace the background
-	// re-hash's period and the session's input idle time (recheck.go).
-	recheckEvery time.Duration
-	userIdle     func() time.Duration
+	// userIdle, set by tests only, replaces the session's input idle time
+	// (recheck.go).
+	userIdle func() time.Duration
 	// facts caches each chat model's capabilities (facts.go).
 	facts factsState
 }
@@ -354,9 +375,12 @@ func newHost(options Options, diagnostics func(string) (slog.Handler, func())) (
 		}
 	}
 	var h *Host
+	// The holder's lease service notes each engine's lease, which the
+	// engine's borrow names (STO-N8, KIT-MR14).
+	leases, notes := noteLeases(options.Leases)
 	r, err := holder.New(holder.Options{
 		Admit:  admit,
-		Leases: options.Leases, Resource: options.Resource, Idle: options.Idle,
+		Leases: leases, Resource: options.Resource, Idle: options.Idle,
 		Renew: options.Renew, Wait: options.Wait, Now: options.Now,
 		// Each lease is labelled with the model it holds for the person's
 		// Memory view (resource RES-L10). The runtime forwards the work, so
@@ -387,9 +411,14 @@ func newHost(options Options, diagnostics func(string) (slog.Handler, func())) (
 		return nil, err
 	}
 	handler, closeDiagnostics := diagnostics("modelhostd")
-	h = &Host{options: options, allow: map[string]Model{},
+	h = &Host{options: options, notes: notes, allow: map[string]Model{},
 		bases: map[string]string{}, hosts: map[string]string{}, resources: r, engines: map[string]*Process{},
 		watch: socketWatch, warm: newWarmer(), loadLogger: slog.New(handler), loadLogClose: closeDiagnostics}
+	// Each engine line becomes a record of this provider (KIT-P2).
+	h.options.Engine.logger = h.loadLogger
+	if options.Video != nil {
+		options.Video.Engine.logger = h.loadLogger
+	}
 	constructed := false
 	defer func() {
 		if !constructed {
@@ -397,6 +426,13 @@ func newHost(options Options, diagnostics func(string) (slog.Handler, func())) (
 		}
 	}()
 	h.warmClient = EngineClient(h, options.OnError)
+	if options.KeyWrap != nil && options.PromptCache != "" {
+		max := options.PromptCacheMax
+		if max <= 0 {
+			max = DefaultPromptCacheMax
+		}
+		h.options.Engine.prompts = &promptStore{dir: options.PromptCache, wrap: options.KeyWrap, max: max}
+	}
 	if options.GPU != nil {
 		// A reset stops every engine through the holder (resource RES-G2).
 		options.GPU.Attach(r)
@@ -422,6 +458,7 @@ func newHost(options Options, diagnostics func(string) (slog.Handler, func())) (
 			return nil, err
 		}
 	}
+	h.recordPlacedPathReads()
 	constructed = true
 	return h, nil
 }
@@ -556,7 +593,7 @@ func (h *Host) component(ctx context.Context, name string, model Model, amount, 
 // engineLoad is one launch of name's engine as a holder load: started only
 // under its own grant of amount, recording the plan and the charge it runs.
 func (h *Host) engineLoad(ctx context.Context, name string, engine Engine, object Object, grant leaseGrant, amount int64, charged *int64, leased *atomic.Bool) holder.Component {
-	return holder.Component{Amount: amount, Start: func() (holder.Owned, error) {
+	return holder.Component{Amount: amount, Start: func(context.Context) (holder.Owned, error) {
 		leased.Store(true)
 		h.recordContextLoad(name, engine.contextLoad)
 		*charged = amount
@@ -565,10 +602,14 @@ func (h *Host) engineLoad(ctx context.Context, name string, engine Engine, objec
 			load.progress.begin()
 			engine.loadPhase = load.progress.publish
 		}
-		process, err := engine.start(object.Path, name, grant)
+		// The lease the holder granted this load is the engine's resource
+		// lease, which its borrow names (STO-N8).
+		grant.lease = h.notes.lease(name)
+		process, err := engine.start(object.Path, object.ID, name, grant)
 		if err != nil {
 			return nil, err
 		}
+		h.recordPathRead(engine, object)
 		if load != nil {
 			load.started = true
 			load.readyAt = time.Time{}
@@ -593,8 +634,10 @@ type ownedProcess struct {
 }
 
 // kit is the provider kit's holder.Owned for this engine (KIT-P5): its
-// readiness through the engine's own probe, then the socket rule at
-// readiness and every watch while it runs (MODELHOST-H3, MODELHOST-L7).
+// readiness through the engine's own probe, then the socket rule: one
+// diagnostic for an engine the kernel denies the network, and for any
+// other a check at readiness and every watch while it runs, with the
+// recorded reason it has no deny (KIT-P7, MODELHOST-H3, MODELHOST-L7).
 func (o *ownedProcess) kit() *engineproc.Owned {
 	ready := o.ready
 	if ready <= 0 {
@@ -607,9 +650,9 @@ func (o *ownedProcess) kit() *engineproc.Owned {
 	}
 	return &engineproc.Owned{Name: o.name, Process: p.owned, ReadyWithin: ready, Probe: p.ready,
 		Progress: progress,
-		Sockets:  func() error { return engineSockets(p) }, SocketWord: networkWord(p), Watch: h.watch,
+		Sockets:  func() error { return engineSockets(p) }, SocketWord: networkWord(p), Watch: h.watch, Sampled: p.sampled,
 		Resident: func() bool { return h.resources.PID(o.name) == p.PID() }, Report: h.options.OnError,
-		OnStop: func() { h.dropEngine(p) }, AfterFailedCheck: h.afterFailedCheck}
+		AfterFailedCheck: h.afterFailedCheck}
 }
 
 func (o *ownedProcess) PID() int { return o.process.PID() }
@@ -623,19 +666,15 @@ func (o *ownedProcess) PID() int { return o.process.PID() }
 // reads EngineDoesNotFit with its remedy (MODELHOST-L9).
 func (o *ownedProcess) Ready(ctx context.Context) error {
 	started := time.Now()
-	if o.process.log != nil {
-		_, logErr := fmt.Fprintf(o.process.log, "%s phase=readiness_begin\n", started.UTC().Format(time.RFC3339Nano))
-		if logErr != nil && o.host.options.OnError != nil {
-			o.host.options.OnError(logErr)
-		}
-	}
+	// The holder has tried BindProcess and reported any refusal. The loan
+	// can now load on either accounting path without another bind or log.
+	o.process.loan.handOver(ctx.Err() == nil)
 	err := o.kit().Ready(ctx)
-	if o.process.log != nil {
-		_, logErr := fmt.Fprintf(o.process.log, "%s phase=readiness elapsed_ms=%d error=%q\n", time.Now().UTC().Format(time.RFC3339Nano), time.Since(started).Milliseconds(), fmt.Sprint(err))
-		if logErr != nil && o.host.options.OnError != nil {
-			o.host.options.OnError(logErr)
-		}
+	readiness := []slog.Attr{slog.String("model", o.name), slog.Int64("elapsed_ms", time.Since(started).Milliseconds())}
+	if err != nil {
+		readiness = append(readiness, slog.String("error", err.Error()))
 	}
+	recordEngine(o.process.logger, "engine readiness", readiness...)
 	if err == nil {
 		if o.load != nil {
 			// Ready runs under the holder lock for this exact start. Publish
@@ -645,19 +684,38 @@ func (o *ownedProcess) Ready(ctx context.Context) error {
 		}
 		return nil
 	}
-	if line := o.process.fit.failure(); line != "" {
-		return refuse(EngineDoesNotFit, "%s did not fit the card (%s): %s", o.name, line, doesNotFitRemedy)
+	if o.process.fit.failure() != "" {
+		// The engine's line stays in its records; a refusal carries no engine
+		// text (KIT-R1, KIT-P2).
+		return refuse(EngineDoesNotFit, "%s did not fit the card: %s", o.name, doesNotFitRemedy)
 	}
 	return err
 }
 
-func (o *ownedProcess) Alive() bool { return o.kit().Alive() }
+// Exited closes when the engine exits, when Alive turns false; the holder
+// waits on it instead of reading Alive on a clock (holder.Exiter).
+func (o *ownedProcess) Exited() <-chan struct{} { return o.process.exited }
+
+func (o *ownedProcess) Alive() bool {
+	select {
+	case <-o.process.exited:
+		return false
+	default:
+		return true
+	}
+}
 
 func (o *ownedProcess) Stop() bool {
+	// Resident conversations are kept while the engine still serves them.
+	if o.Alive() {
+		o.host.saveConversations(o.host.hosts[o.name], o.process)
+	}
 	deadline := time.Now().Add(stopWithin)
-	if !o.kit().Stop() {
+	o.process.stop(stopWithin)
+	if o.Alive() {
 		return false
 	}
+	o.host.dropEngine(o.process)
 	if err := o.process.waitCleanup(deadline); err != nil {
 		if errors.Is(err, errCleanupPending) {
 			if o.host.options.OnError != nil {
@@ -709,4 +767,75 @@ func (h *Host) Close() {
 }
 func (h *Host) yield(request res.YieldRequest) (res.YieldAnswer, string) {
 	return h.resources.Yield(request)
+}
+
+// recordPathRead records a model's file in OA's catalogue as read by path,
+// since llama-server at the pinned release takes a model only as -m FNAME
+// (MODELHOST-L1): the plain file stays even where OA holds a package of it,
+// and the loader logs that it passes the package over (provider kit
+// INF-MP16, INF-MP17). It runs once the engine started. A pinned model is
+// recorded under its pin, after the launch proved the file against it. A
+// model with no content pin, and its vision projector, name no digest: each
+// catalogue entry holding that file is recorded (ReadsByPathAt).
+func (h *Host) recordPathRead(engine Engine, object Object) {
+	if h.options.Packages == nil || object.Path == "" {
+		return
+	}
+	if engine.modelPin != nil {
+		h.options.Packages.ReadsByPath(digest.Prefix+engine.modelPin.SHA256, object.Path, object.Size, "llama-server")
+	} else {
+		h.options.Packages.ReadsByPathAt(object.Path, "llama-server")
+	}
+	if engine.projector != "" {
+		h.options.Packages.ReadsByPathAt(engine.projector, "llama-server")
+	}
+}
+
+// recordPlacedPathReads records, when the host is made and before any
+// engine launches, each file its engines read by path in OA's catalogue
+// (provider kit INF-MP16, "Recorded path readers"): every allowlisted
+// model's file and vision projector as the source resolves them, and every
+// file of the video set's places record. The files are not proved here, so
+// none is recorded under a digest of its own: an entry is recorded only when
+// one of its plain files is that file, by path or file identity
+// (ReadsByPathAt). A model the source cannot resolve now is recorded at its
+// load.
+func (h *Host) recordPlacedPathReads() {
+	if h.options.Packages == nil {
+		return
+	}
+	for _, m := range h.options.Models {
+		object, err := h.options.Source.Resolve(m.Store, m.Object, h.options.Engine.accepts())
+		if err != nil || object.Path == "" {
+			continue
+		}
+		h.options.Packages.ReadsByPathAt(object.Path, "llama-server")
+		if projector, ok := h.projector(object); ok && projector.Path != "" {
+			h.options.Packages.ReadsByPathAt(projector.Path, "llama-server")
+		}
+	}
+	if v := h.options.Video; v != nil && v.Engine.Places != "" {
+		where, err := readPlaces(v.Engine.Places, v.Engine.Set)
+		if err != nil {
+			return
+		}
+		RecordVideoPathReads(h.options.Packages, where)
+	}
+}
+
+// RecordVideoPathReads records each placed file of a video model set, where
+// sd-server reads it by path, in OA's catalogue (ReadsByPathAt): a models
+// install calls it as it places the set, and the host again when it is made.
+func RecordVideoPathReads(packages *modelpack.Loader, where map[string]string) {
+	if packages == nil {
+		return
+	}
+	paths := make([]string, 0, len(where))
+	for _, p := range where {
+		paths = append(paths, p)
+	}
+	slices.Sort(paths)
+	for _, p := range paths {
+		packages.ReadsByPathAt(p, "sd-server")
+	}
 }

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	configwire "github.com/openabstractions/abstraction-config/go/abstraction/config"
+	configclient "github.com/openabstractions/abstraction-config/go/client"
 	"github.com/openabstractions/abstraction-provider-modelhost/go/declaration"
 	resource "github.com/openabstractions/abstraction-resource/go/client"
 	rights "github.com/openabstractions/abstraction-rights/go/abstraction/rights/api"
@@ -19,10 +20,6 @@ import (
 // owner names the same key on the chat facet.
 const modelContextKey = declaration.ContextKey
 
-// contextReadBudget bounds each load's reads of memory and the person's
-// choice; a slow or absent service reads as unknown and Automatic.
-const contextReadBudget = 2 * time.Second
-
 // capacityReader is the resource table read the context plan needs.
 type capacityReader interface {
 	HoldersContext(context.Context, string, bool) (resource.ResourceState, error)
@@ -31,11 +28,10 @@ type capacityReader interface {
 // machineCapacity answers the bytes the model's resource pool holds: the
 // capacity the resource table reports for it, which is the pool the lease
 // book admits against (resource CONTRACT.md RES-L2). The model host computes
-// no memory figure of its own. Zero means the table did not answer.
+// no memory figure of its own. Zero means the table did not answer within
+// ctx, the load's context, or the transport's own call budget.
 func machineCapacity(table capacityReader, name string) func(context.Context) int64 {
 	return func(ctx context.Context) int64 {
-		ctx, cancel := context.WithTimeout(ctx, contextReadBudget)
-		defer cancel()
 		state, err := table.HoldersContext(ctx, name, false)
 		if err != nil {
 			return 0
@@ -52,11 +48,10 @@ type typedReader interface {
 // contextChoice answers the person's per-conversation context for a family
 // from model_context, and zero for Automatic. The model host is OA's own
 // program: its read never asks the person, and a read that fails or is
-// refused is logged before the load runs at Automatic.
+// refused is logged before the load runs at Automatic. The read runs within
+// ctx, the load's context, and the transport's own call budget.
 func contextChoice(config typedReader, logf func(error)) func(context.Context, string) int64 {
 	return func(ctx context.Context, family string) int64 {
-		ctx, cancel := context.WithTimeout(ctx, contextReadBudget)
-		defer cancel()
 		result, err := config.ReadTypedContext(ctx, []string{modelContextKey})
 		if err != nil {
 			logf(fmt.Errorf("model_context read failed; %s loads at Automatic: %w", family, err))
@@ -105,16 +100,21 @@ func refusalText(detail *rights.RefusalDetail) string {
 	return fmt.Sprintf(" (%s %s %s)", detail.Source, detail.Decision, detail.Action)
 }
 
-// typedObserver is the configuration observation the reload watch needs.
+// typedObserver is the configuration observation the reload watch needs:
+// observer@2 ObserveKeys for the keys it names, which the config client
+// serves through Observe filtered on changed when the runtime lacks the
+// method (config CFG-W19).
 type typedObserver interface {
-	ObserveTypedContext(context.Context, string, int64) (configwire.ConfigObservationV2, error)
+	ObserveTypedKeysContext(context.Context, []string, string, int64) (configwire.ConfigObservationV2, error)
 }
 
-// contextWatchWait is one observation's wait. A failed or refused
+// contextWatchWait is one observation's wait: the wire maximum, which
+// parks on the runtime's config service until model_context changes
+// (IPC-A5). A failed or refused
 // observation pauses contextWatchBackoff, doubling up to
 // contextWatchBackoffMax while failures repeat.
 var (
-	contextWatchWait       = 25 * time.Second
+	contextWatchWait       = time.Duration(configclient.ObserveKeysWait) * time.Millisecond
 	contextWatchBackoff    = 30 * time.Second
 	contextWatchBackoffMax = 10 * time.Minute
 )
@@ -133,7 +133,8 @@ var contextWatchPause = func(ctx context.Context, d time.Duration) bool {
 
 // watchModelContext tells changed about each family whose model_context
 // value differs from the last snapshot, until ctx ends (decision D's reload,
-// 2026-11-08). The first snapshot is the baseline. A failed or refused
+// 2026-11-08). It observes model_context alone, and a change to another key
+// does not wake it. The first snapshot is the baseline. A failed or refused
 // observation is asked again after a pause that doubles up to its bound;
 // a failure is logged when its text differs from the one before, and the
 // first good answer after failures is logged once. An unchanged answer
@@ -165,7 +166,7 @@ func watchModelContext(ctx context.Context, config typedObserver, changed func(s
 		backoff, logged, failures = contextWatchBackoff, "", 0
 	}
 	for ctx.Err() == nil {
-		observation, err := config.ObserveTypedContext(ctx, cursor, contextWatchWait.Milliseconds())
+		observation, err := config.ObserveTypedKeysContext(ctx, []string{modelContextKey}, cursor, contextWatchWait.Milliseconds())
 		if ctx.Err() != nil {
 			return
 		}

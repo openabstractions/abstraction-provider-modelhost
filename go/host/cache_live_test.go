@@ -636,7 +636,7 @@ func TestLiveCacheKnowledge(t *testing.T) {
 		Models: []Model{{Name: name, Store: "live", Object: "model"}},
 		Engine: Engine{Program: program, Pin: pin, Record: EngineRecord(state, pin),
 			Arguments: []string{"--ctx-size", "8192", "--ubatch-size", "512", "--parallel", "1", "--flash-attn", "on", "--no-mmap", "--log-verbosity", "4"},
-			Sockets:   sockets, MemoryLimit: 24 << 30, Ready: 90 * time.Second, Stderr: log},
+			Sockets:   sockets, MemoryLimit: 24 << 30, Ready: 90 * time.Second, tap: log},
 		Source: fakeSource{objects: map[string]Object{"live/model": {Store: "live", ID: "model", Path: model, File: filepath.Base(model), Family: "qwen35moe", Size: info.Size()}}},
 		Leases: newFakeLeases(), Idle: time.Hour,
 	})
@@ -1166,7 +1166,7 @@ func cacheKnowledgeResidentSequenceMode(ctx context.Context, h *Host, name strin
 	var mu sync.Mutex
 	records := map[string]inference.Record{}
 	changed := make(chan struct{})
-	provider, err := inference.New(inference.Config{ChatLogicalOwner: "modelhost", Router: router.New(engine), HTTP: client,
+	provider, err := newEngineProvider(inference.Config{ChatLogicalOwner: "modelhost", Router: router.New(engine), HTTP: client,
 		Decide: func(context.Context, inference.Subject, string, string) (string, error) { return "permitted", nil },
 		Apply: func(context.Context, inference.Subject, string, string, string) (map[string]string, string) {
 			return nil, "applied"
@@ -1302,7 +1302,7 @@ func cacheKnowledgeResidentSequenceMode(ctx context.Context, h *Host, name strin
 			// its terminal page under an independent finite cleanup context.
 			cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), cacheKnowledgeCleanupBudget)
 			defer cancelCleanup()
-			provider.CancelV3(subject, admission.Request)
+			provider.CancelV3(context.Background(), subject, admission.Request)
 			for {
 				page, err := cacheKnowledgeObserve(cleanupCtx, func(waitCtx context.Context) wire.ChatPage {
 					return provider.ObserveV3(waitCtx, subject, admission.Request, cursor, 256, 65536, 1000)
@@ -1791,7 +1791,7 @@ func liveProductionCacheKnowledge(t *testing.T, diagnosticOnly bool, awakeMode .
 	output := &cacheKnowledgeAbortWriter{tap: newFitTap(log), stop: func(line string) { monitor.fail("allocation failure: " + line); cancel() }}
 	configured := []string{"--log-verbosity", "4"}
 	h, err := newTestHost(Options{Models: []Model{{Name: name, Store: "live", Object: "model"}},
-		Engine: Engine{Program: program, Pin: pin, Record: EngineRecord(state, pin), Arguments: configured, Sockets: sockets, MemoryLimit: memoryLimit, Ready: 90 * time.Second, Stderr: output},
+		Engine: Engine{Program: program, Pin: pin, Record: EngineRecord(state, pin), Arguments: configured, Sockets: sockets, MemoryLimit: memoryLimit, Ready: 90 * time.Second, tap: output},
 		Source: source, Leases: newFakeLeases(), Idle: time.Hour, OnEngineExit: func(value EngineExit) { engineExits <- value }})
 	if err != nil {
 		t.Fatal(err)

@@ -112,6 +112,9 @@ func (g mediaGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return g.refuse(req, err)
 	}
+	if req.Method == http.MethodPost && req.URL != nil && req.URL.Path == "/v1/chat/completions" {
+		raw = namedToolChoice(raw)
+	}
 	var release func(bool)
 	prefill := false
 	cut := ""

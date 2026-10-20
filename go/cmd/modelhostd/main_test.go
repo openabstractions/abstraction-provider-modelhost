@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -22,6 +24,8 @@ import (
 	"github.com/openabstractions/abstraction-identity/go/privatedir/privatetest"
 	"github.com/openabstractions/abstraction-provider-modelhost/go/host"
 	"github.com/openabstractions/abstraction-provider-modelhost/go/service"
+	resource "github.com/openabstractions/abstraction-resource/go/client"
+	"github.com/openabstractions/abstraction-resource/go/holder"
 )
 
 func TestServeStartupKeepsUnprovenMissingEngineVisible(t *testing.T) {
@@ -39,7 +43,7 @@ func TestServeStartupKeepsUnprovenMissingEngineVisible(t *testing.T) {
 				}
 			}
 			var diagnostics bytes.Buffer
-			check, status := prepareServeStartup(t.Context(), pin, filepath.Join(dir, pin.Program), state, filepath.Join(t.TempDir(), "modelhostd.exe"), dir, programfiles.NewVerifier(programfiles.Options{}), &diagnostics)
+			check, _, status := prepareServeStartup(t.Context(), pin, filepath.Join(dir, pin.Program), state, filepath.Join(t.TempDir(), "modelhostd.exe"), dir, programfiles.NewVerifier(programfiles.Options{}), &diagnostics, programfiles.RefuseElevated)
 			if status != 0 || check.State != service.EngineUnverified || check.Reason != "engine:custom_path" || diagnostics.Len() != 0 {
 				t.Fatalf("startup status %d, check %#v, diagnostics %q", status, check, diagnostics.String())
 			}
@@ -68,6 +72,274 @@ func TestHelpOutputFailureIsNotSuccess(t *testing.T) {
 	}
 }
 
+func TestServePackageRequiresResourceEndpoint(t *testing.T) {
+	t.Setenv("OA_TEST_ALLOW_INSTALLED_RUNTIME", "")
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	base := []string{"serve-package", "--endpoint", filepath.Join(dir, "relay.sock"),
+		"--package", filepath.Join(dir, "package"), "--state", state, "--runtime-program", self}
+	const resourceEndpoint = "ABSTRACTION_RESOURCE_ENDPOINT"
+	for _, tc := range []struct {
+		name, flag, env string
+		status          int
+		diagnostic      string
+	}{
+		{name: "missing", status: 1, diagnostic: "resource endpoint: " + bootstrap.ErrNoTrustedInstallation.Error()},
+		{name: "flag", flag: "fixture-resource", status: 2, diagnostic: "oa-engine.json"},
+		{name: "environment", env: "fixture-resource", status: 2, diagnostic: "oa-engine.json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := base
+			if tc.flag != "" {
+				args = append(args, "--resource-endpoint", tc.flag)
+			}
+			var out, errs bytes.Buffer
+			status := run(args, &out, &errs, func(key string) string {
+				if key == resourceEndpoint {
+					return tc.env
+				}
+				return ""
+			})
+			if status != tc.status || out.Len() != 0 || !strings.Contains(errs.String(), tc.diagnostic) {
+				t.Fatalf("status %d, stdout %q, stderr %q; want %d, empty stdout and %q", status, out.String(), errs.String(), tc.status, tc.diagnostic)
+			}
+			if _, err := os.Stat(state); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("state folder readback: %v; want no directory", err)
+			}
+		})
+	}
+}
+
+func TestServeRequiresResourceEndpointBeforeProviderState(t *testing.T) {
+	t.Setenv("OA_TEST_ALLOW_INSTALLED_RUNTIME", "")
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	base := []string{"serve", "--endpoint", filepath.Join(dir, "modelhost.sock"),
+		"--model", "fixture=oa-test/object", "--home", dir, "--runtime-program", self}
+	for _, kind := range []string{"missing", "flag", "environment"} {
+		t.Run(kind, func(t *testing.T) {
+			args := append(slices.Clone(base), "--state", state)
+			wantStatus, wantText := 1, "resource endpoint: "+bootstrap.ErrNoTrustedInstallation.Error()
+			if kind != "missing" {
+				args[len(args)-1] = "relative"
+				wantStatus, wantText = 2, "--state relative is not an absolute path"
+			}
+			if kind == "flag" {
+				args = append(args, "--resource-endpoint", "fixture-resource")
+			}
+			var out, diagnostics bytes.Buffer
+			status := run(args, &out, &diagnostics, func(key string) string {
+				if kind == "environment" && key == "ABSTRACTION_RESOURCE_ENDPOINT" {
+					return "fixture-resource"
+				}
+				return ""
+			})
+			if status != wantStatus || out.Len() != 0 || !strings.Contains(diagnostics.String(), wantText) {
+				t.Fatalf("status %d, stdout %q, stderr %q; want %d and %q", status, out.String(), diagnostics.String(), wantStatus, wantText)
+			}
+			if _, err := os.Lstat(state); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("provider state path changed: %v", err)
+			}
+		})
+	}
+}
+
+func TestServeHostShutdownReportsConfirmation(t *testing.T) {
+	t.Run("joined", func(t *testing.T) {
+		runDone := make(chan struct{})
+		stopped := false
+		err := joinServeHost(t.Context(), func() { stopped = true }, runDone, func() error {
+			close(runDone)
+			return nil
+		})
+		if !stopped || err != nil {
+			t.Fatalf("confirmed shutdown not joined: stopped=%t, err=%v", stopped, err)
+		}
+	})
+	t.Run("retained", func(t *testing.T) {
+		runDone := make(chan struct{})
+		close(runDone)
+		held := errors.New("lease remains held")
+		err := joinServeHost(t.Context(), func() {}, runDone, func() error { return held })
+		if !errors.Is(err, held) {
+			t.Fatalf("retained lease diagnostic lost: %v", err)
+		}
+	})
+	t.Run("run unconfirmed", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		runDone := make(chan struct{})
+		closed := make(chan struct{})
+		err := joinServeHost(ctx, func() {}, runDone, func() error {
+			close(closed)
+			cancel()
+			return nil
+		})
+		if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "host shutdown unconfirmed") {
+			t.Fatalf("unconfirmed shutdown reported incorrectly: %v", err)
+		}
+		select {
+		case <-closed:
+		default:
+			t.Fatal("host cleanup was deferred while Run was still held")
+		}
+		close(runDone)
+	})
+	t.Run("close unconfirmed", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		runDone, release, joined := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		close(runDone)
+		err := joinServeHost(ctx, func() {}, runDone, func() error {
+			cancel()
+			<-release
+			close(joined)
+			return nil
+		})
+		close(release)
+		<-joined
+		if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "host shutdown unconfirmed") {
+			t.Fatalf("unfinished cleanup reported as joined: %v", err)
+		}
+	})
+}
+
+type unusedServeGrant struct {
+	serveLeaseService
+	releaseErr error
+	applied    bool
+	releases   int
+}
+
+func (*unusedServeGrant) Acquire(string, int64, time.Duration) (resource.AcquireResult, error) {
+	return resource.AcquireResult{Outcome: resource.AcquireOutcomeAcquired, Lease: &resource.Lease{ID: "fixture-grant"}}, nil
+}
+
+func (s *unusedServeGrant) Release(id string) (resource.LeaseChange, error) {
+	if id != "fixture-grant" {
+		return resource.LeaseChange{}, fmt.Errorf("unexpected grant %q", id)
+	}
+	s.releases++
+	if s.releaseErr == nil && s.applied {
+		return resource.LeaseChange{Applied: true, Lease: &resource.Lease{ID: id}}, nil
+	}
+	return resource.LeaseChange{}, s.releaseErr
+}
+
+func TestServeHostShutdownTracksAnUnusedGrant(t *testing.T) {
+	ctx := t.Context()
+	releaseErr := errors.New("fixture release unavailable")
+	service := &unusedServeGrant{releaseErr: releaseErr}
+	leases := &serveLeases{serveLeaseService: service}
+	h, err := holder.New(holder.Options{Leases: leases, Resource: "memory"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	startErr := errors.New("fixture start refused before spawning")
+	if err := h.Ensure(ctx, "fixture", func() (holder.Component, error) {
+		return holder.Component{Amount: 1, Start: func(context.Context) (holder.Owned, error) { return nil, startErr }}, nil
+	}); !errors.Is(err, startErr) {
+		t.Fatalf("the acquired grant did not reach the unused path: %v", err)
+	}
+	if lease, _ := h.Snapshot("fixture"); lease != "" || service.releases != 1 {
+		t.Fatalf("the fixture must leave no resident and one failed release: lease=%q releases=%d", lease, service.releases)
+	}
+	runDone := make(chan struct{})
+	close(runDone)
+	shutdown := func() error {
+		err := joinServeHost(ctx, func() {}, runDone, func() error {
+			h.Close()
+			return nil
+		})
+		return errors.Join(err, leases.unsettledReleases())
+	}
+	if err := shutdown(); !errors.Is(err, releaseErr) || service.releases != 2 {
+		t.Fatalf("unused grant release was unconfirmed: err=%v releases=%d", err, service.releases)
+	}
+	service.releaseErr = nil
+	if err := shutdown(); !errors.Is(err, errServeReleaseUnconfirmed) || service.releases != 3 {
+		t.Fatalf("non-applied retry did not retain the pending release: err=%v releases=%d", err, service.releases)
+	}
+	if err := shutdown(); !errors.Is(err, errServeReleaseUnconfirmed) || service.releases != 3 {
+		t.Fatalf("the holder's native non-applied result changed: err=%v releases=%d", err, service.releases)
+	}
+	service.applied = true
+	change, err := leases.Release("fixture-grant")
+	if err != nil || !change.Applied {
+		t.Fatalf("the caller did not receive the applied reply: %+v, %v", change, err)
+	}
+	if err := shutdown(); err != nil || service.releases != 4 {
+		t.Fatalf("confirmed retry did not settle the earlier failure: err=%v releases=%d", err, service.releases)
+	}
+}
+
+func TestServePackageRequiresAPositiveAmount(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	system, arch := runtime.GOOS, runtime.GOARCH
+	if system == "darwin" {
+		system = "macos"
+	}
+	if arch == "amd64" {
+		arch = "x64"
+	}
+	const program = "inert fixture bytes"
+	const positiveAmount = "the engine package fixture states no positive amount to lease"
+	for _, tc := range []struct {
+		name, resources string
+		status          int
+		diagnostic      string
+	}{
+		{name: "missing resources", status: 2, diagnostic: positiveAmount},
+		{name: "missing base", resources: `,"resources":{"device":"cpu"}`, status: 2, diagnostic: positiveAmount},
+		{name: "zero", resources: `,"resources":{"device":"cpu","base":0}`, status: 2, diagnostic: positiveAmount},
+		{name: "negative", resources: `,"resources":{"device":"cpu","base":-1}`, status: 2, diagnostic: "oa-engine.json: refused: bad_value"},
+		{name: "invalid type", resources: `,"resources":{"device":"cpu","base":"eight"}`, status: 2, diagnostic: "oa-engine.json: refused:"},
+		{name: "positive", resources: `,"resources":{"device":"cpu","base":8}`, status: 1, diagnostic: "state folder: --state relative is not an absolute path"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			manifest := fmt.Sprintf(`{
+				"name":"fixture","version":"1","publisher":"test","serves":["abstraction.inference/chat@3"],
+				"binding":{"kind":"oa-ipc"},
+				"builds":[{"os":%q,"arch":%q,"backend":"cpu","program":"inert.exe",
+					"files":[{"path":"inert.exe","size":%d,"sha256":"%x"}]}],
+				"parts":[]%s
+			}`, system, arch, len(program), sha256.Sum256([]byte(program)), tc.resources)
+			if err := os.WriteFile(filepath.Join(dir, "oa-engine.json"), []byte(manifest), 0600); err != nil {
+				t.Fatal(err)
+			}
+			state := filepath.Join(dir, "state")
+			stateArg := state
+			if tc.name == "positive" {
+				// Prove admission reaches the next validation without installing a package.
+				stateArg = "relative"
+			}
+			args := []string{"serve-package", "--endpoint", filepath.Join(dir, "relay.sock"),
+				"--resource-endpoint", filepath.Join(dir, "resource.sock"), "--package", dir,
+				"--state", stateArg, "--runtime-program", self}
+			var out, errs bytes.Buffer
+			status := run(args, &out, &errs, func(string) string { return "" })
+			if status != tc.status || out.Len() != 0 || !strings.Contains(errs.String(), tc.diagnostic) {
+				t.Fatalf("status %d, stdout %q, stderr %q; want %d, empty stdout and %q", status, out.String(), errs.String(), tc.status, tc.diagnostic)
+			}
+			if _, err := os.Stat(state); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("state folder readback: %v; want no directory", err)
+			}
+		})
+	}
+}
+
 // engine install refuses an archive other than the pinned release and writes
 // no engine folder for it.
 func TestEngineInstallRefusesAnUnpinnedArchive(t *testing.T) {
@@ -77,11 +349,11 @@ func TestEngineInstallRefusesAnUnpinnedArchive(t *testing.T) {
 	}
 	dir := filepath.Join(t.TempDir(), "engine")
 	var out, errs bytes.Buffer
-	status := run([]string{"engine", "install", "--archive", archive, "--dir", dir, "--state", t.TempDir()},
-		&out, &errs, func(string) string { return "" })
-	// The reviewed pin carries an app-local Visual C++ runtime the publisher's
-	// ZIP lacks, so the publisher-archive route refuses before reading it.
-	want := "--archive cannot stage llama.cpp b10825: the publisher's ZIP lacks the Microsoft Visual C++"
+	status := runEngine([]string{"install", "--archive", archive, "--dir", dir, "--state", t.TempDir()},
+		&out, &errs, programfiles.RefuseElevated)
+	// The pin carries an app-local Visual C++ runtime the build
+	// ZIP lacks, so the --archive route refuses before reading it.
+	want := "--archive cannot stage llama.cpp b10825-oa.1: the build ZIP lacks the Microsoft Visual C++"
 	if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
 		want = "no reviewed llama.cpp release is pinned"
 	}
@@ -109,7 +381,11 @@ func TestEnginePinJSONNamesTheSameReviewedFilesAndBundle(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	want := host.LlamaCppB10825WindowsVulkan.Info()
+	pin, ok := host.PinnedEngine("windows", "amd64")
+	if !ok {
+		t.Fatal("no Windows x64 engine pin")
+	}
+	want := pin.Info()
 	if got.Schema != 1 || got.Release != want.Release || got.Program != want.Program ||
 		got.Archive != want.Archive || got.Bundle != want.Bundle || len(got.Files) != len(want.Files) {
 		t.Fatalf("unexpected pin JSON: %s", out.String())
@@ -139,8 +415,8 @@ func TestEngineInstallRefusesAnUnpinnedBundle(t *testing.T) {
 	}
 	dir := filepath.Join(t.TempDir(), "engine")
 	var out, errs bytes.Buffer
-	status := run([]string{"engine", "install", "--bundle", bundle, "--dir", dir, "--state", t.TempDir()},
-		&out, &errs, func(string) string { return "" })
+	status := runEngine([]string{"install", "--bundle", bundle, "--dir", dir, "--state", t.TempDir()},
+		&out, &errs, programfiles.RefuseElevated)
 	want := "reduced engine bundle"
 	if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
 		want = "no reviewed llama.cpp release is pinned"
@@ -150,6 +426,46 @@ func TestEngineInstallRefusesAnUnpinnedBundle(t *testing.T) {
 	}
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Fatalf("a refused bundle left %s: %v", dir, err)
+	}
+}
+
+func TestDirectEngineInstallChecksCallerBeforeCreatingState(t *testing.T) {
+	if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
+		t.Skip("the direct chat and video archive routes require their Windows x64 pins")
+	}
+	video, videoOK := host.PinnedVideoEngine(runtime.GOOS, runtime.GOARCH)
+	oaVideo, oaVideoOK := host.PinnedOAVideoEngine(runtime.GOOS, runtime.GOARCH)
+	if !videoOK || !oaVideoOK || video.Archive == oaVideo.Archive {
+		t.Fatal("the two reviewed video archives must have different names")
+	}
+	for _, route := range []struct {
+		name, kind, inputFlag, inputName string
+	}{
+		{"chat bundle", kindLlamaCpp, "--bundle", "missing.zip"},
+		{"video publisher archive", kindSdCpp, "--archive", video.Archive},
+		{"video OA archive", kindSdCpp, "--archive", oaVideo.Archive},
+	} {
+		t.Run(route.name, func(t *testing.T) {
+			base := t.TempDir()
+			var out, diagnostics bytes.Buffer
+			calls := 0
+			status := runEngine([]string{"install", "--kind", route.kind, route.inputFlag, filepath.Join(base, route.inputName),
+				"--dir", filepath.Join(base, "engine"), "--state", filepath.Join(base, "state")}, &out, &diagnostics, func() error {
+				calls++
+				entries, err := os.ReadDir(base)
+				if err != nil || len(entries) != 0 {
+					t.Fatalf("install effects before caller check: %v, %v", entries, err)
+				}
+				return programfiles.ErrArchive
+			})
+			if calls != 1 || status != 1 || out.Len() != 0 || !strings.Contains(diagnostics.String(), programfiles.ErrArchive.Error()) {
+				t.Fatalf("caller checks %d, status %d, stdout %q, stderr %q", calls, status, out.String(), diagnostics.String())
+			}
+			entries, err := os.ReadDir(base)
+			if err != nil || len(entries) != 0 {
+				t.Fatalf("the refused install changed the fixture folder: %v, %v", entries, err)
+			}
+		})
 	}
 }
 

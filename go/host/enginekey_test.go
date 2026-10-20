@@ -60,7 +60,7 @@ func TestTheEngineRequiresThePerLaunchKey(t *testing.T) {
 	argsFile := filepath.Join(t.TempDir(), "args")
 	e.fixture = []string{"--fake-args-file", argsFile}
 	output := &lockedBuffer{}
-	e.Stderr = output
+	e.tap = output
 	var reports []string
 	var mu sync.Mutex
 	h := composed(t, newFakeLeases(), func(o *Options) {

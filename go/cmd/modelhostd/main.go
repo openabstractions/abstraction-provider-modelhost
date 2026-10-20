@@ -13,7 +13,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/openabstractions/abstraction-facade/go-core/crashoutput"
 	timestampwire "github.com/openabstractions/abstraction-job/go/rec"
+	loan "github.com/openabstractions/abstraction-storage/go/abstraction/storage/loan"
 	"io"
 	"log/slog"
 	"os"
@@ -22,18 +24,25 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	configclient "github.com/openabstractions/abstraction-config/go/client"
 	"github.com/openabstractions/abstraction-facade/go-core/bootstrap"
 	registration "github.com/openabstractions/abstraction-facade/go/abstraction/facade/registration"
 	"github.com/openabstractions/abstraction-facade/go/programfiles"
+	"github.com/openabstractions/abstraction-identity/listen"
 	inference "github.com/openabstractions/abstraction-inference/go"
 	modelwire "github.com/openabstractions/abstraction-model/go/abstraction/model/api"
 	modelservice "github.com/openabstractions/abstraction-model/go/service"
+	"github.com/openabstractions/abstraction-provider-kit/go/engineproc"
+	"github.com/openabstractions/abstraction-provider-kit/go/modelpack"
+	"github.com/openabstractions/abstraction-provider-kit/go/modelplace"
 	"github.com/openabstractions/abstraction-provider-kit/go/providerhost"
 	"github.com/openabstractions/abstraction-provider-kit/go/sdcpp"
 	resource "github.com/openabstractions/abstraction-resource/go/client"
+	"github.com/openabstractions/abstraction-resource/go/holder"
+	router "github.com/openabstractions/abstraction-router/go"
 	"github.com/openabstractions/abstraction-storage/go/digest"
 	"github.com/openabstractions/abstraction-storage/go/layout"
 
@@ -52,7 +61,7 @@ the lease released.
 
 The daemon downloads nothing. --engine names the llama-server of the one
 llama.cpp release this provider launches, staged by 'modelhostd engine install
---bundle' from the reduced ZIP in the OA package. The publisher's ZIP lacks
+--bundle' from the reduced ZIP in the OA package. The build ZIP lacks
 the Microsoft Visual C++ runtime the engine needs, so --archive refuses it.
 Before each start the engine folder is hashed against the pin and held
 unchanged while the engine runs. Without --engine, when the path names no
@@ -98,11 +107,12 @@ Usage:
   modelhostd serve --endpoint NAME --engine PATH --model NAME=STORE/OBJECT
                    [--model NAME=STORE/OBJECT]... [--resource-endpoint PATH]
                    [--model-content STORE/OBJECT=sha256:HEX:BYTES]...
-                   [--resource NAME] [--engine-arg ARG]... [--embeddings]
+                   [--resource NAME] [--residency NAME] [--key-wrap NAME] [--engine-arg ARG]... [--embeddings]
                    [--idle DURATION] [--wait DURATION]
                    [--ready DURATION] [--chat-memory-limit BYTES]
                    [--runtime-program PATH]
-                   [--config FILE] [--home DIR] [--state DIR] [--verbose]
+                   [--config FILE] [--home DIR] [--state DIR]
+                   [--model-store DIR]
                    [--video-model SET --video-engine PATH
                     [--video-engine-arg ARG]... [--video-time-limit DURATION]
                     [--video-ready DURATION]
@@ -227,6 +237,15 @@ Options:
                            that starts the provider sets to its own; without
                            that, the installed runtime's
   --resource NAME          the resource the residency is held on; default card:0
+  --residency NAME         model residency's endpoint (residencyd beside this
+                           program, normally residency). An engine OA built
+                           borrows its model there and reads no model file;
+                           without it, or when the borrow fails, the engine
+                           reads the model file
+  --key-wrap NAME          the credentials service that wraps the persisted
+                           prompt cache's keys (normally credentials-v1, the
+                           starting runtime's own); without it no prompt
+                           cache is kept on disk
   --idle DURATION          unload a model nothing has asked for; default 5m
   --wait DURATION          how long holders have to yield for one load; default 1m
   --ready DURATION         how long a model has to load; default 3m
@@ -245,7 +264,11 @@ Options:
                            Engine sockets live under %LOCALAPPDATA%\oa\s on
                            Windows, $XDG_RUNTIME_DIR/oa or /tmp/oa-<uid> on
                            Linux and $TMPDIR/oa on macOS, whatever --state is
-  --verbose                write the engine's own output to stderr
+  --model-store DIR        OA's model store, whose catalogue records each
+                           pinned model the engine reads by path, so its
+                           plain file stays; default the runtime's under
+                           %LOCALAPPDATA%\openabstractions\runtime-v1\models;
+                           an empty value records nothing
   --archive ZIP            engine install --kind sdcpp: the publisher's reviewed
                            archive; llama.cpp refuses it (it lacks the Visual
                            C++ runtime the engine needs; use --bundle)
@@ -300,6 +323,10 @@ through the runtime, which binds the caller and decides its rules first.
 `
 
 func main() {
+	// The runtime that launched this provider names a crash output file
+	// and reads it after an exit (logging LOG-S18).
+	//unchecked: crash capture is diagnostics; the provider runs without it
+	_ = crashoutput.CrashOutputFromEnvironment()
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr, os.Getenv))
 }
 
@@ -319,9 +346,11 @@ func run(args []string, stdout, stderr io.Writer, getenv func(string) string) in
 	case "serve":
 		return runServe(args[1:], stdout, stderr, getenv)
 	case "declare":
-		return runServeMode(args[1:], stdout, stderr, getenv, true)
+		return runServeMode(args[1:], stdout, stderr, getenv, true, programfiles.RefuseElevated)
+	case "serve-package":
+		return runServePackage(args[1:], stdout, stderr, getenv)
 	case "engine":
-		return runEngine(args[1:], stdout, stderr)
+		return runEngine(args[1:], stdout, stderr, programfiles.RefuseElevated)
 	case "models":
 		return runModels(args[1:], stdout, stderr, getenv)
 	case "gpu":
@@ -392,6 +421,79 @@ func applyModelContents(models []host.Model, values []string) error {
 	return nil
 }
 
+// serveLeaseService preserves the holder's ordinary and no-yield reads.
+type serveLeaseService interface {
+	holder.Leases
+	holder.FreeLeases
+	Holders(string, bool) (resource.ResourceState, error)
+}
+
+// serveLeases records unsettled release calls, including a grant the holder
+// could never attach to a resident. Only an applied Release on that grant
+// clears its diagnostic.
+type serveLeases struct {
+	serveLeaseService
+	mu       sync.Mutex
+	failures map[string]error
+}
+
+var errServeReleaseUnconfirmed = errors.New("lease service did not confirm the release")
+
+func (l *serveLeases) Release(id string) (resource.LeaseChange, error) {
+	change, err := l.serveLeaseService.Release(id)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err == nil && change.Applied {
+		delete(l.failures, id)
+	} else {
+		if l.failures == nil {
+			l.failures = make(map[string]error)
+		}
+		cause := err
+		if cause == nil {
+			// A non-applied response does not establish that this grant ended.
+			cause = errServeReleaseUnconfirmed
+		}
+		l.failures[id] = cause
+	}
+	return change, err
+}
+
+func (l *serveLeases) unsettledReleases() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.failures) == 0 {
+		return nil
+	}
+	var first string
+	for id := range l.failures {
+		if first == "" || id < first {
+			first = id
+		}
+	}
+	return fmt.Errorf("host shutdown unconfirmed: %d grant releases were not confirmed: %w", len(l.failures), l.failures[first])
+}
+
+// joinServeHost starts host cleanup as soon as shutdown is requested and
+// waits for both the close and the background run within the same budget.
+func joinServeHost(ctx context.Context, stop context.CancelFunc, runDone <-chan struct{}, closeHost func() error) error {
+	stop()
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- closeHost() }()
+	var closeErr error
+	for runDone != nil || closeDone != nil {
+		select {
+		case <-runDone:
+			runDone = nil
+		case closeErr = <-closeDone:
+			closeDone = nil
+		case <-ctx.Done():
+			return errors.Join(closeErr, fmt.Errorf("host shutdown unconfirmed: %w", ctx.Err()))
+		}
+	}
+	return closeErr
+}
+
 func parseModel(entry string) (host.Model, error) {
 	name, object, ok := strings.Cut(entry, "=")
 	if !ok || name == "" || object == "" {
@@ -405,10 +507,10 @@ func parseModel(entry string) (host.Model, error) {
 }
 
 func runServe(args []string, stdout, stderr io.Writer, getenv func(string) string) int {
-	return runServeMode(args, stdout, stderr, getenv, false)
+	return runServeMode(args, stdout, stderr, getenv, false, programfiles.RefuseElevated)
 }
 
-func runServeMode(args []string, stdout, stderr io.Writer, getenv func(string) string, declare bool) int {
+func runServeMode(args []string, stdout, stderr io.Writer, getenv func(string) string, declare bool, refuseInstall func() error) int {
 	if wantsHelp(args) {
 		if _, err := io.WriteString(stdout, usage); err != nil {
 			return 1
@@ -426,6 +528,8 @@ func runServeMode(args []string, stdout, stderr io.Writer, getenv func(string) s
 	embeddings := fs.Bool("embeddings", false, "")
 	resourceEndpoint := fs.String("resource-endpoint", getenv("ABSTRACTION_RESOURCE_ENDPOINT"), "")
 	resourceName := fs.String("resource", host.DefaultResource, "")
+	residencyName := fs.String("residency", "", "")
+	keyWrapName := fs.String("key-wrap", "", "")
 	idle := fs.Duration("idle", host.DefaultIdle, "")
 	wait := fs.Duration("wait", host.DefaultWait, "")
 	ready := fs.Duration("ready", host.DefaultReady, "")
@@ -434,7 +538,7 @@ func runServeMode(args []string, stdout, stderr io.Writer, getenv func(string) s
 	fs.Var(&configs, "config", "")
 	home := fs.String("home", "", "")
 	stateDir := fs.String("state", "", "")
-	verbose := fs.Bool("verbose", false, "")
+	modelStore := fs.String("model-store", modelplace.DefaultModelStore(getenv), "")
 	var models, modelContents, engineArgs, videoArgs repeated
 	fs.Var(&models, "model", "")
 	fs.Var(&modelContents, "model-content", "")
@@ -544,6 +648,15 @@ func runServeMode(args []string, stdout, stderr io.Writer, getenv func(string) s
 		fmt.Fprintf(stderr, "modelhostd serve: %v\n", err)
 		return 2
 	}
+	leaseEndpoint := *resourceEndpoint
+	if leaseEndpoint == "" {
+		leaseEndpoint, err = runtimeEndpoint(getenv, "ABSTRACTION_RESOURCE_ENDPOINT", "resource-table-v1")
+		if err != nil {
+			//unchecked: the startup refusal is carried by the exit status
+			fmt.Fprintf(stderr, "modelhostd serve: resource endpoint: %v\n", err)
+			return 1
+		}
+	}
 	if len(configs) == 0 {
 		configs = repeated{getenv("INVENTORYD_CONFIG")}
 	}
@@ -563,7 +676,11 @@ func runServeMode(args []string, stdout, stderr io.Writer, getenv func(string) s
 		return 2
 	}
 
-	state, err := stateFolder(*stateDir)
+	report := func(err error) {
+		//unchecked: callback has no return path; a failed diagnostic cannot turn a failed model action into success
+		fmt.Fprintf(stderr, "modelhostd: %v\n", err)
+	}
+	state, err := providerhost.ResolveStateFolder(*stateDir, statePath, report)
 	if err != nil {
 		//unchecked: CLI output; the process exit code, not a returned error, already reports the outcome
 		fmt.Fprintf(stderr, "modelhostd serve: %v\n", err)
@@ -573,16 +690,15 @@ func runServeMode(args []string, stdout, stderr io.Writer, getenv func(string) s
 	pin, _ := host.PinnedEngine(runtime.GOOS, runtime.GOARCH)
 	engineCheck := service.EngineCheck{Kind: service.EngineCheckKind, Copy: pin.Release, State: service.EngineUnverified,
 		Reason: "engine:unobserved", Checked: timestampwire.FormatTimestamp(time.Now())}
+	var engineCache string
 	if len(allowed) > 0 && pin.Bundle.Name != "" {
 		self, err := os.Executable()
 		if err == nil {
 			dir, cacheErr := layout.DefaultEngineDir("llama.cpp", pin.Release)
 			if cacheErr == nil {
-				cacheErr = layout.EnsureNoBackup(filepath.Dir(dir))
-			}
-			if cacheErr == nil {
+				engineCache = filepath.Dir(dir)
 				var status int
-				engineCheck, status = prepareServeStartup(context.Background(), pin, *engine, state, self, dir, programfiles.NewVerifier(programfiles.Options{}), stderr)
+				engineCheck, *engine, status = prepareServeStartup(context.Background(), pin, *engine, state, self, dir, programfiles.NewVerifier(programfiles.Options{}), stderr, refuseInstall)
 				if status != 0 {
 					return status
 				}
@@ -596,28 +712,37 @@ func runServeMode(args []string, stdout, stderr io.Writer, getenv func(string) s
 			return 1
 		}
 	}
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		//unchecked: startup failure is reported by the exit status
+		fmt.Fprintf(stderr, "modelhostd serve: %v\n", err)
+		return 2
+	}
+	if engineCache != "" {
+		if err := layout.EnsureNoBackup(engineCache); err != nil {
+			//unchecked: startup failure is reported by the exit status
+			fmt.Fprintf(stderr, "modelhostd serve: prepare bundled engine: %v\n", err)
+			return 1
+		}
+	}
 
-	leaseEndpoint := *resourceEndpoint
-	if leaseEndpoint == "" {
-		leaseEndpoint = resource.DefaultEndpoint()
-	}
-	report := func(err error) {
-		//unchecked: callback has no return path; a failed diagnostic cannot turn a failed model action into success
-		fmt.Fprintf(stderr, "modelhostd: %v\n", err)
-	}
 	handler, closeDiagnostics := resolvedDiagnostics("modelhostd")
 	defer closeDiagnostics()
 	logger := slog.New(handler)
-	leases := resource.New(leaseEndpoint)
+	removeEngineLogs(state, logger)
+	// The runtime's own lease and config services are verified as the
+	// serving runtime, so their observations park (IPC-A5).
+	runtimeServer := providerhost.RuntimeServer(getenv)
+	leaseServer := runtimeServer
+	if leaseEndpoint != getenv("ABSTRACTION_RESOURCE_ENDPOINT") {
+		leaseServer = nil
+	}
+	leases := resource.NewWithTransport(listen.FrameClient{Endpoint: leaseEndpoint, Server: leaseServer})
+	hostLeases := &serveLeases{serveLeaseService: leases}
 	gpu, err := newGPUGuard(state, leases, stderr, report, logger)
 	if err != nil {
 		//unchecked: CLI output; the process exit code, not a returned error, already reports the outcome
 		fmt.Fprintf(stderr, "modelhostd serve: %v\n", err)
 		return 1
-	}
-	engineOut := io.Writer(nil)
-	if *verbose {
-		engineOut = stderr
 	}
 	// provider is assigned below, after model; Active closes over it so the
 	// idle clock can ask the inference provider whether an operation for the
@@ -627,7 +752,19 @@ func runServeMode(args []string, stdout, stderr io.Writer, getenv func(string) s
 	var provider *inference.Provider
 	// The model host reads and watches model_context as OA's own provider,
 	// under its registration's config key (decision D, 2026-11-08).
-	settings := configclient.Discover()
+	configEndpoint, configErr := runtimeEndpoint(getenv, "ABSTRACTION_CONFIG_ENDPOINT", "config-v1")
+	var settings *configclient.Client
+	var chooseContext func(context.Context, string) int64
+	if configErr != nil {
+		report(fmt.Errorf("config endpoint: model_context uses Automatic: %w", configErr))
+	} else {
+		configServer := runtimeServer
+		if configEndpoint != getenv("ABSTRACTION_CONFIG_ENDPOINT") {
+			configServer = nil
+		}
+		settings = configclient.NewWithTransport(listen.FrameClient{Endpoint: configEndpoint, Server: configServer})
+		chooseContext = contextChoice(settings, report)
+	}
 	var video *host.VideoOptions
 	// One content store serves this endpoint: the runtime stages chat input
 	// images and video first frames in it, and reads video results from it
@@ -650,14 +787,39 @@ func runServeMode(args []string, stdout, stderr io.Writer, getenv func(string) s
 		video = &host.VideoOptions{Model: *videoModel, Store: content.Store, TimeLimit: *videoTimeLimit,
 			Engine: host.VideoEngine{Program: *videoEngine, Pin: videoPin, Record: host.VideoEngineRecord(state, videoPin),
 				Set: set, Places: host.VideoModelPlaces(state, set), ModelRecord: host.VideoModelRecord(state, set),
-				Arguments: videoArgs, Ready: *videoReady, Log: filepath.Join(state, "logs", "sd-server.log"), MemoryLimit: *videoMemory}}
+				Arguments: videoArgs, Ready: *videoReady, MemoryLimit: *videoMemory,
+				// OA's build, when engine install staged it here, runs in its
+				// launch set's AppContainer on an inherited endpoint; the
+				// publisher's --video-engine is the fallback.
+				OA: host.OAVideoBuild(state, runtime.GOOS, runtime.GOARCH), Sandboxed: true}}
+	}
+	lender, err := residencyBorrowing(*residencyName)
+	if err != nil {
+		//unchecked: CLI output; the process exit code, not a returned error, already reports the outcome
+		fmt.Fprintf(stderr, "modelhostd serve: --residency: %v\n", err)
+		return 2
+	}
+	keyWrapper, err := credentialsKeyWrap(*keyWrapName, getenv, programs)
+	if err != nil {
+		//unchecked: CLI output; the process exit code, not a returned error, already reports the outcome
+		fmt.Fprintf(stderr, "modelhostd serve: --key-wrap: %v\n", err)
+		return 2
+	}
+	promptCache := ""
+	if keyWrapper != nil {
+		promptCache = promptCacheDir(stderr)
 	}
 	model, err := host.New(host.Options{
-		Models: allowed,
+		KeyWrap:     keyWrapper,
+		PromptCache: promptCache,
+		Models:      allowed,
 		Engine: host.Engine{Program: *engine, Pin: pin, Record: host.EngineRecord(state, pin),
-			Arguments: engineArgs, Embeddings: *embeddings, Ready: *ready, MemoryLimit: *chatMemory, Stderr: engineOut},
+			Arguments: engineArgs, Embeddings: *embeddings, Ready: *ready, MemoryLimit: *chatMemory, Borrowing: lender,
+			// Each launch runs where the kernel denies it the network
+			// (KIT-P7, MODELHOST-L7).
+			Sandboxed: true},
 		Source:   host.NewLocalStores(env),
-		Leases:   leases,
+		Leases:   hostLeases,
 		GPU:      gpu,
 		Resource: *resourceName,
 		Idle:     *idle,
@@ -665,7 +827,7 @@ func runServeMode(args []string, stdout, stderr io.Writer, getenv func(string) s
 		// Each curated model load reads this machine's memory pool and the
 		// person's chosen context through the runtime's own services.
 		Capacity:      machineCapacity(leases, *resourceName),
-		ContextChoice: contextChoice(settings, report),
+		ContextChoice: chooseContext,
 		Active: func(name string) bool {
 			if provider == nil {
 				return false
@@ -683,6 +845,7 @@ func runServeMode(args []string, stdout, stderr io.Writer, getenv func(string) s
 		OnError:      report,
 		OnEngineExit: engineExitReport(stderr, logger),
 		Video:        video,
+		Packages:     modelPackages(*modelStore, logger),
 	})
 	if err != nil {
 		//unchecked: the construction failure is reported below
@@ -691,7 +854,12 @@ func runServeMode(args []string, stdout, stderr io.Writer, getenv func(string) s
 		fmt.Fprintf(stderr, "modelhostd serve: %v\n", err)
 		return 2
 	}
-	defer model.Close()
+	shutdownOwned := false
+	defer func() {
+		if !shutdownOwned {
+			model.Close()
+		}
+	}()
 	// The engine hosts declare each model's facts, read from its files
 	// before the router is built; a read still running after the bound
 	// completes in the background and reaches Describe (MODELHOST-L12).
@@ -719,7 +887,7 @@ func runServeMode(args []string, stdout, stderr io.Writer, getenv func(string) s
 	}
 	defer provider.Close()
 
-	served, err := service.Listen(address, provider, programs...)
+	served, err := service.Listen(provider, programs...)
 	if err != nil {
 		//unchecked: CLI output; the process exit code, not a returned error, already reports the outcome
 		fmt.Fprintf(stderr, "modelhostd serve: %v\n", err)
@@ -730,9 +898,21 @@ func runServeMode(args []string, stdout, stderr io.Writer, getenv func(string) s
 	// this host's residency (MODELHOST-H10).
 	served.Residents = model.Residents
 	served.ResidentContexts = model.LoadedContexts
+	// Each resident's card, size, last use and unload time, which the
+	// router reports as the host's residents (models ps).
+	served.ResidentModels = model.ResidentModels
 	// The chat@3 description states each model's capabilities, which the
 	// runtime's router reads as the aliases' (MODELHOST-L12).
 	served.ModelCapabilities = service.ModelCapabilities(model)
+	// Every service states the binding and reason of the package each kind
+	// launches on this machine, which the runtime shows on the engine
+	// (architect ruling 2026-11-28 B, amendment).
+	// The video kind states OA's sd-server or the publisher fallback, as
+	// the host launches it.
+	chatServed, videoServed := *engine != "", *videoModel != ""
+	served.EngineBindings = func() []router.Engine {
+		return host.LaunchedEngineBindings(chatServed, videoServed, model.VideoRunsOABuild())
+	}
 	// The content store the runtime stages chat images and first frames in,
 	// and video@1, share this endpoint (CONTRACT.md MODELHOST-V9).
 	served.Content = content.Component
@@ -747,9 +927,21 @@ func runServeMode(args []string, stdout, stderr io.Writer, getenv func(string) s
 	defer stop()
 	done := make(chan struct{})
 	go func() { defer close(done); model.Run(ctx) }()
-	contextDone := make(chan struct{})
-	go func() { defer close(contextDone); watchModelContext(ctx, settings, model.ContextChanged, report) }()
-	defer func() { stop(); <-contextDone }()
+	if settings != nil {
+		contextDone := make(chan struct{})
+		go func() { defer close(contextDone); watchModelContext(ctx, settings, model.ContextChanged, report) }()
+		defer func() { stop(); <-contextDone }()
+		if promptCache != "" {
+			// The Faster replies settings and Clear apply live (ruling 14;
+			// batch-2 ruling of 2026-12-05, item 3).
+			apply := func(persist bool, max int64, clear string) error {
+				return errors.Join(model.SetPromptCachePolicy(persist, max), model.ClearPromptCacheOnce(clear))
+			}
+			policyDone := make(chan struct{})
+			go func() { defer close(policyDone); watchPromptPolicy(ctx, settings, apply, report) }()
+			defer func() { stop(); <-policyDone }()
+		}
+	}
 	gpuDone := make(chan struct{})
 	go func() { defer close(gpuDone); gpu.Run(ctx) }()
 	defer func() { stop(); <-gpuDone; gpu.Flush() }()
@@ -764,13 +956,23 @@ func runServeMode(args []string, stdout, stderr io.Writer, getenv func(string) s
 	fmt.Fprintf(stdout, "modelhostd serving abstraction.inference/chat@1 on %s; engines at %s\n",
 		address, strings.Join(bases, ", "))
 	err = served.Serve(ctx)
-	stop()
-	//unchecked: shutdown path; model.Close was already deferred above (idempotent), this just runs it before the wait below rather than at function exit
-	model.Close()
-	select {
-	case <-done:
-	case <-time.After(30 * time.Second):
-	}
+	shutdownOwned = true
+	shutdown, endShutdown := context.WithTimeout(context.Background(), engineproc.StopWithin)
+	defer endShutdown()
+	err = errors.Join(err, joinServeHost(shutdown, stop, done, func() error {
+		model.Close()
+		names := model.Models()
+		if *videoModel != "" {
+			names = append(names, *videoModel)
+		}
+		for _, name := range names {
+			if model.Lease(name) != "" {
+				return fmt.Errorf("host shutdown unconfirmed: lease for %s is still held", name)
+			}
+		}
+		return nil
+	}))
+	err = errors.Join(err, hostLeases.unsettledReleases())
 	if err != nil {
 		//unchecked: CLI output; the process exit code, not a returned error, already reports the outcome
 		fmt.Fprintf(stderr, "modelhostd serve: %v\n", err)
@@ -780,15 +982,22 @@ func runServeMode(args []string, stdout, stderr io.Writer, getenv func(string) s
 }
 
 // prepareServeStartup owns the preparation observation and its CLI exit policy.
-// It runs before provider construction, listening or engine execution.
-func prepareServeStartup(ctx context.Context, pin host.EnginePin, program, state, self, dir string, files *programfiles.Verifier, stderr io.Writer) (service.EngineCheck, int) {
-	check, err := prepareServeEngineObserved(ctx, pin, program, state, self, dir, files, stderr)
+// It runs before provider construction, listening or engine execution, and
+// returns the program serve launches: the declared one, or the installed
+// pin's in dir when the declaration names an earlier pin's folder
+// (servedEngineProgram).
+func prepareServeStartup(ctx context.Context, pin host.EnginePin, program, state, self, dir string, files *programfiles.Verifier, stderr io.Writer, refuseInstall func() error) (service.EngineCheck, string, int) {
+	program, staged := servedEngineProgram(ctx, pin, program, state, self, dir, files, stderr, refuseInstall)
+	check, err := prepareServeEngineObserved(ctx, pin, program, state, self, dir, files, stderr, refuseInstall)
 	if err != nil {
 		//unchecked: startup failure is reported by the exit status
 		fmt.Fprintf(stderr, "modelhostd serve: prepare bundled engine: %v\n", err)
-		return check, 1
+		return check, program, 1
 	}
-	return check, 0
+	if staged && check.State == service.EngineCurrent {
+		check.State = service.EngineRepaired
+	}
+	return check, program, 0
 }
 
 // writeServeDeclaration reports configured producer facts through the same
@@ -874,14 +1083,7 @@ func runtimeProgramsAt(self string, configured []string) ([]string, error) {
 // stateFolder is this provider's private state: dir when it is given, or
 // <account data>/OpenAbstractions/providers/modelhost (layout.AccountData). It is made when absent.
 func stateFolder(dir string) (string, error) {
-	dir, err := statePath(dir)
-	if err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", err
-	}
-	return dir, nil
+	return providerhost.PrepareStateFolder(dir, statePath, nil)
 }
 
 // statePath is the state folder stateFolder names, without making it.
@@ -900,7 +1102,7 @@ func statePath(dir string) (string, error) {
 }
 
 // runEngine stages and releases the pinned engine folder (VISION 2026-10-01).
-func runEngine(args []string, stdout, stderr io.Writer) int {
+func runEngine(args []string, stdout, stderr io.Writer, refuseInstall func() error) int {
 	if len(args) == 0 || wantsHelp(args) || args[0] == "help" {
 		if _, err := io.WriteString(stdout, usage); err != nil {
 			return 1
@@ -954,7 +1156,7 @@ func runEngine(args []string, stdout, stderr io.Writer) int {
 	switch *kind {
 	case kindLlamaCpp:
 	case kindSdCpp:
-		return runVideoEngine(args[0], *archive, *dir, *engine, *stateDir, engineArgs, stdout, fail)
+		return runVideoEngine(args[0], *archive, *dir, *engine, *stateDir, engineArgs, stdout, fail, refuseInstall)
 	default:
 		return fail(2, "--kind is llamacpp or sdcpp, not %q", *kind)
 	}
@@ -980,7 +1182,10 @@ func runEngine(args []string, stdout, stderr io.Writer) int {
 			return fail(2, "give one of --archive (publisher ZIP) or --bundle (reduced OA package ZIP)")
 		}
 		if *archive != "" && pin.CarriesRuntime() {
-			return fail(1, "--archive cannot stage llama.cpp %s: the publisher's ZIP lacks the %s the engine needs; give --bundle with the engine ZIP OpenAbstractions installs in tools\\engines", pin.Release, pin.Runtime.Name)
+			return fail(1, "--archive cannot stage llama.cpp %s: the build ZIP lacks the %s the engine needs; give --bundle with the engine ZIP OpenAbstractions installs in tools\\engines", pin.Release, pin.Runtime.Name)
+		}
+		if err := refuseInstall(); err != nil {
+			return fail(1, "%v", err)
 		}
 		state, err := stateFolder(*stateDir)
 		if err != nil {
@@ -1089,10 +1294,43 @@ func runEngine(args []string, stdout, stderr io.Writer) int {
 	return fail(2, "unknown command; see modelhostd help")
 }
 
+// residencyBorrowing is model residency on the endpoint name names, served by
+// residencyd beside this program; nil for an empty name. An engine whose pin
+// takes loans borrows its model there (KIT-MB7); a lender that does not
+// answer leaves every launch on the model file.
+func residencyBorrowing(name string) (loan.Borrowing, error) {
+	if name == "" {
+		return nil, nil
+	}
+	address, err := serveEndpoint(name)
+	if err != nil {
+		return nil, err
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	program := "residencyd"
+	if runtime.GOOS == "windows" {
+		program += ".exe"
+	}
+	return host.ResidencyBorrowing(address, filepath.Join(filepath.Dir(self), program), 2*time.Minute)
+}
+
+// runtimeEndpoint is the endpoint of one of the starting runtime's services:
+// the value getenv reads for variable, which a runtime sets for each provider it starts (facade FAC-R8),
+// else that service's installed endpoint for this account.
+func runtimeEndpoint(getenv func(string) string, variable, service string) (string, error) {
+	if endpoint := getenv(variable); endpoint != "" {
+		return endpoint, nil
+	}
+	return bootstrap.InstalledEndpoint(service)
+}
+
 // serveEndpoint routes CLI input only; bootstrap owns account placement.
 func serveEndpoint(value string) (string, error) {
 	windowsDrive := len(value) >= 3 && ((value[0] >= 'A' && value[0] <= 'Z') || (value[0] >= 'a' && value[0] <= 'z')) && value[1] == ':' && (value[2] == '/' || value[2] == '\\')
-	if filepath.IsAbs(value) || strings.HasPrefix(value, "/") || strings.HasPrefix(value, `\\`) || windowsDrive {
+	if filepath.IsAbs(value) || strings.HasPrefix(value, "/") || strings.HasPrefix(value, `\\`) || windowsDrive || listen.MessageEndpoint(value) {
 		return value, nil
 	}
 	address, err := bootstrap.Endpoint(value)
@@ -1105,3 +1343,23 @@ func serveEndpoint(value string) (string, error) {
 // factsReadBound is how long start waits for the models' facts before the
 // router is built.
 const factsReadBound = 10 * time.Second
+
+// modelPackages is OA's model store under dir, the runtime's (provider kit
+// INF-MP17). The engines this provider launches read model files by path,
+// and the store's catalogue records each pinned model they read, so its
+// plain file stays and no package of it is built (INF-MP16). A store the
+// runtime has not made yet, or one that cannot be opened, records nothing,
+// with one log line.
+func modelPackages(dir string, logger *slog.Logger) *modelpack.Loader {
+	if dir == "" {
+		logger.Info("model packages: no model store is named; path reads are not recorded")
+		return nil
+	}
+	l, err := modelpack.OpenLoader(dir, modelpack.LoaderOptions{Name: "modelhost", Profile: "modelhost",
+		Logf: func(format string, args ...any) { logger.Info(fmt.Sprintf(format, args...)) }})
+	if err != nil {
+		logger.Info("model packages: path reads are not recorded", "error", err)
+		return nil
+	}
+	return l
+}

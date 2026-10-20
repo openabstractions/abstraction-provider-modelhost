@@ -1,5 +1,6 @@
-// Command fakesdserver is a stand-in for stable-diffusion.cpp's sd-server
-// with a video model loaded: /sdcpp/v1/capabilities, /sdcpp/v1/vid_gen,
+// Command fakesdserver is a stand-in for stable-diffusion.cpp's sd-server,
+// the publisher's on loopback or OA's on its inherited endpoint, with a
+// video model loaded: /sdcpp/v1/capabilities, /sdcpp/v1/vid_gen,
 // /sdcpp/v1/jobs/{id} and its cancel route, answering as master-843's
 // sd.cpp routes and async job table do, with a small WebM
 // as every result. The model host's video tests spawn it, so they measure
@@ -27,6 +28,10 @@ import (
 
 // webm is a container whose leading bytes net/http sniffs as video/webm.
 var webm = []byte("\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01\x42\xf7\x81\x01\x42\x82\x84webm")
+
+// avi is a RIFF AVI header net/http sniffs as video/avi: the result of a job
+// that asked for AVI, as OA's build writes until it has a WebM writer.
+var avi = []byte("RIFF\x24\x00\x00\x00AVI LIST\x04\x00\x00\x00hdrl")
 
 type job struct {
 	ID        string
@@ -69,7 +74,7 @@ func main() {
 	opts := map[string]string{}
 	var switches []string
 	values := map[string]bool{"--listen-ip": true, "-l": true, "--listen-port": true, "--diffusion-model": true,
-		"--t5xxl": true, "--tae": true, "--llm": true, "--vae": true, "--audio-vae": true, "--hires-upscalers-dir": true, "--max-vram": true, "--backend": true, "-t": true, "--vae-tile-size": true}
+		"--t5xxl": true, "--tae": true, "--llm": true, "--vae": true, "--audio-vae": true, "--hires-upscalers-dir": true, "--hires-upscaler-file": true, "--max-vram": true, "--backend": true, "-t": true, "--vae-tile-size": true}
 	args := os.Args[1:]
 	for i := 0; i < len(args); i++ {
 		word := args[i]
@@ -121,6 +126,11 @@ func main() {
 		if opts["--hires-upscalers-dir"] != "" {
 			model = append(model, "--hires-upscalers-dir")
 		}
+		// OA's build takes the upscaler as <name>=<path>.
+		if _, path, ok := strings.Cut(opts["--hires-upscaler-file"], "="); ok {
+			opts["--fake-upscaler-file"] = path
+			model = append(model, "--fake-upscaler-file")
+		}
 	}
 	for _, flag := range model {
 		if _, err := os.Stat(opts[flag]); err != nil {
@@ -165,6 +175,21 @@ func main() {
 	})
 	mux.HandleFunc("/sdcpp/v1/vid_gen", s.vidGen)
 	mux.HandleFunc("/sdcpp/v1/jobs/", s.jobRoute)
+	// OA's sd-server serves the endpoint its launcher handed it and opens
+	// no socket of its own (ENGINE-E7, point D).
+	if ip := opts["--listen-ip"]; strings.HasPrefix(ip, endpointPrefix) {
+		if _, ok := opts["--listen-port"]; ok {
+			fmt.Fprintln(os.Stderr, "fakesdserver: an inherited endpoint takes no port")
+			os.Exit(2)
+		}
+		listener, err := adopt(ip, opts["--fake-refusals-file"])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		_ = http.Serve(listener, mux)
+		return
+	}
 	// The stand-in listens on loopback alone: a listener beyond it makes
 	// Windows Defender Firewall prompt the person at the machine. Tests of
 	// the loopback check inject the socket table instead.
@@ -346,6 +371,9 @@ func (s *server) view(j *job) map[string]any {
 	switch j.Status {
 	case "completed":
 		data, mime, frames, fps := webm, "video/webm", j.Frames, j.FPS
+		if j.Format == "avi" {
+			data, mime = avi, "video/x-msvideo"
+		}
 		if s.container != nil {
 			data = s.container
 		}

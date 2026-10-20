@@ -1,0 +1,169 @@
+{
+  "name": "stable-diffusion.cpp-oa-vulkan",
+  "version": "master-843-462d675-oa.1",
+  "publisher": "OpenAbstractions",
+  "serves": [
+    "abstraction.inference/video@1"
+  ],
+  "binding": {
+    "kind": "http-inherited",
+    "kit": "sdcpp",
+    "reason": "sd-server serves its HTTP API until E2's sd.cpp package serves video@1 over OA IPC"
+  },
+  "builds": [
+    {
+      "os": "windows",
+      "arch": "x64",
+      "backend": "vulkan",
+      "program": "sd-server.exe",
+      "files": [
+        {
+          "path": "ggml-base.dll",
+          "size": 668672,
+          "sha256": "16ff1b2e26b204fd8a59a860f630a8b5bc4ca3d2bccaed3476123dee0220dc3b"
+        },
+        {
+          "path": "ggml-cpu-alderlake.dll",
+          "size": 833024,
+          "sha256": "89829a793f7be957f6c408c2ac0926a15f89de5eb5b0040cbd5af4574486b592"
+        },
+        {
+          "path": "ggml-cpu-cannonlake.dll",
+          "size": 877568,
+          "sha256": "ee4ed812f069a20f92f0b02ce35eeb28b93e36c1b481a9b9d275fce344116748"
+        },
+        {
+          "path": "ggml-cpu-cascadelake.dll",
+          "size": 875008,
+          "sha256": "7a94eeeb829be885dceaad1f3520649e67d9d2023a0c44fb48579f23696967b0"
+        },
+        {
+          "path": "ggml-cpu-haswell.dll",
+          "size": 834048,
+          "sha256": "4cb4e61529a127f7b3b369a2658cd479b91f667220993d213436fd34bf331a1e"
+        },
+        {
+          "path": "ggml-cpu-icelake.dll",
+          "size": 875008,
+          "sha256": "88e9a81a01fa0399318d87cdf598360248ff7c0c2ac1e10829da1e3bd7272411"
+        },
+        {
+          "path": "ggml-cpu-sandybridge.dll",
+          "size": 826368,
+          "sha256": "609dfa9d81251209a127ef5228f7208016ef753b96aab7c14338f0b8087d00b1"
+        },
+        {
+          "path": "ggml-cpu-skylakex.dll",
+          "size": 877568,
+          "sha256": "3cbb99eadb6ac5f3c42d8930e89d8af3cb90e73aabc3835b991b9141c5c5735b"
+        },
+        {
+          "path": "ggml-cpu-sse42.dll",
+          "size": 813056,
+          "sha256": "8c288beca49313cbf2970b127f283e386c828b71f66bd09cd5629b86094b3c46"
+        },
+        {
+          "path": "ggml-cpu-x64.dll",
+          "size": 817664,
+          "sha256": "15544df47985f9bcab1b0d658b83caee867e27231a2125916c977169a275e484"
+        },
+        {
+          "path": "ggml-vulkan.dll",
+          "size": 52116992,
+          "sha256": "6b2639e47f31dfb69a425d7ea46297461a6b799b06799f33e46201da3bb222b2"
+        },
+        {
+          "path": "ggml.dll",
+          "size": 65536,
+          "sha256": "f87b45219e13496bd73e97c5481840039583ad3526bcb3ba702fa120c7d29f94"
+        },
+        {
+          "path": "ggml.txt",
+          "size": 1078,
+          "sha256": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d"
+        },
+        {
+          "path": "sd-server.exe",
+          "size": 998400,
+          "sha256": "07acfe14edf3e1551d8967c0bda43b6c860a993502631055236da849b6897881"
+        },
+        {
+          "path": "stable-diffusion.cpp.txt",
+          "size": 1062,
+          "sha256": "b53fa08f515cb5a6fff7b9fd8fcd0961a4b80df29d74372d25e1f9171aa042ee"
+        },
+        {
+          "path": "stable-diffusion.dll",
+          "size": 52677632,
+          "sha256": "fc2584aea4495b82fd867224df14372b9a5163e49c51039e0059ef7a2ac4ad12"
+        }
+      ],
+      "archive": {
+        "name": "sd-master-462d675-oa.1-win-vulkan-x64.zip",
+        "size": 114160500,
+        "sha256": "14af5fbf1a5ded9cf09529fef4bb422ac5069dc19252e84e7e3cac9f251ebc17",
+        "source_commit": "462d675018dee398881ab50a86df58aaaa5aab40"
+      },
+      "review": "research/security-reviews/stable-diffusion.cpp-master-843-462d675-oa.1.md"
+    }
+  ],
+  "parts": [
+    {
+      "role": "diffusion_model",
+      "formats": [
+        "gguf",
+        "safetensors"
+      ],
+      "required": true,
+      "loans": [
+        "path"
+      ]
+    },
+    {
+      "role": "text_encoder",
+      "formats": [
+        "gguf"
+      ],
+      "required": true,
+      "loans": [
+        "path"
+      ]
+    },
+    {
+      "role": "vae",
+      "formats": [
+        "safetensors"
+      ],
+      "required": true,
+      "loans": [
+        "path"
+      ]
+    },
+    {
+      "role": "audio_vae",
+      "formats": [
+        "safetensors"
+      ],
+      "required": false,
+      "loans": [
+        "path"
+      ]
+    },
+    {
+      "role": "upscaler",
+      "formats": [
+        "safetensors"
+      ],
+      "required": false,
+      "loans": [
+        "path"
+      ]
+    }
+  ],
+  "resources": {
+    "device": "gpu",
+    "costs": {
+      "weight_byte": 1
+    }
+  }
+}

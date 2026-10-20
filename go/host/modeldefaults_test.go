@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -41,7 +42,12 @@ func TestCuratedModelDefaultsRequireCurrentMatchingProof(t *testing.T) {
 	if got.modelPin != nil {
 		t.Fatal("current Hashed observation created a launch pin without Content")
 	}
-	want := []string{"--parallel", "1", "--ctx-size", "32768", "--spec-type", "draft-mtp", "--spec-draft-n-max", "3"}
+	// With the memory unknown the plan serves the model's own context in one slot.
+	plan, ok := modelservice.PlanContext(entry.Family, 0, 0)
+	if !ok {
+		t.Fatal("no context plan for the curated code model")
+	}
+	want := []string{"--parallel", "1", "--ctx-size", strconv.FormatInt(plan.Context, 10), "--spec-type", "draft-mtp", "--spec-draft-n-max", "3"}
 	if !reflect.DeepEqual(got.Arguments, want) {
 		t.Fatalf("defaults %v", got.Arguments)
 	}

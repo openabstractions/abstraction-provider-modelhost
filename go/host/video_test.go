@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	logwire "github.com/openabstractions/abstraction-logging/go/abstraction/logging"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -29,25 +30,21 @@ import (
 	"github.com/openabstractions/abstraction-identity/go/trustedpath"
 	inference "github.com/openabstractions/abstraction-inference/go"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
+
 	"github.com/openabstractions/abstraction-provider-kit/go/sdcpp"
 	bridge "github.com/openabstractions/abstraction-provider-modelbridge/go/bridge"
 	storage "github.com/openabstractions/abstraction-storage/go"
 )
 
 func TestVideoTransportDiagnosticIsInformationalAndPinned(t *testing.T) {
-	var log, output bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&log, nil)))
-	t.Cleanup(func() { slog.SetDefault(previous) })
-	e := VideoEngine{Pin: SdCppMaster843WindowsVulkan}
-	e.logTransport(&output)
-	for _, want := range []string{`"level":"INFO"`, `"engine":"sd-server"`, e.Pin.Release, `"transport":"tcp-loopback"`, "IPC not implemented in this adopter"} {
+	var log bytes.Buffer
+	e := VideoEngine{Pin: reviewedVideoPin(), logger: slog.New(slog.NewJSONHandler(&log, nil))}
+	e.logTransport(e.publisher(), videoSampled, errors.New("OA's sd-server build is not installed"))
+	for _, want := range []string{`"level":"INFO"`, `"engine":"sd-server"`, e.Pin.Release, `"binding":"loopback"`,
+		`"oa_build":"OA's sd-server build is not installed"`, `"deny":"sampled"`} {
 		if !strings.Contains(log.String(), want) {
 			t.Fatalf("missing %q: %s", want, log.String())
 		}
-	}
-	if !strings.Contains(output.String(), e.Pin.Release) {
-		t.Fatal(output.String())
 	}
 }
 
@@ -61,7 +58,7 @@ var fakeSDServer = sync.OnceValues(func() (string, error) {
 	if runtime.GOOS == "windows" {
 		target += ".exe"
 	}
-	build := exec.Command("go", "build", "-o", target, "./testdata/fakesdserver")
+	build := exec.Command("go", "build", "-buildvcs=false", "-o", target, "./testdata/fakesdserver")
 	if out, err := build.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("build fakesdserver: %v\n%s", err, out)
 	}
@@ -169,8 +166,9 @@ func newVideoFixture(t *testing.T, fixture ...string) *videoFixture {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256(raw)
-	pin := EnginePin{Release: "test", Program: filepath.Base(program),
-		Files: []programfiles.File{{Path: filepath.Base(program), Size: int64(len(raw)), SHA256: hex.EncodeToString(sum[:])}}}
+	// The stand-in's pin is read from a stable-diffusion.cpp package
+	// manifest, as the provider reads its bundled one (KIT-PK2).
+	pin := testVideoPackagePin(t, programfiles.File{Path: filepath.Base(program), Size: int64(len(raw)), SHA256: hex.EncodeToString(sum[:])})
 	set, searches := testModelSet(t, root)
 	state := testRecordState(t, root)
 	files := programfiles.NewVerifier(programfiles.Options{ACL: openACL{}})
@@ -189,7 +187,7 @@ func newVideoFixture(t *testing.T, fixture ...string) *videoFixture {
 	return &videoFixture{dir: root, store: store, requests: requests, files: files, placed: placed, engine: VideoEngine{
 		Program: program, Pin: pin, Record: VideoEngineRecord(state, pin), Set: set,
 		Places: VideoModelPlaces(state, set), ModelRecord: VideoModelRecord(state, set), Files: files,
-		Ready: 30 * time.Second, Log: filepath.Join(state, "logs", "sd-server.log"),
+		Ready: testReady(t),
 		fixture: append([]string{"--fake-requests-dir=" + requests, "--fake-args-file=" + filepath.Join(root, "args.txt"),
 			"--fake-env-file=" + filepath.Join(root, "env.txt"), "--fake-cancels-file=" + filepath.Join(root, "cancels.txt")}, fixture...),
 	}}
@@ -231,10 +229,29 @@ func videoRequest(id string) wire.VideoRequest {
 	return wire.VideoRequest{RequestID: id, Model: testVideoModel, Prompt: "a lighthouse at dusk", Size: "auto", DurationMs: 2000}
 }
 
+// testWaitEnd is when a wait on the engine gives up. Host load sets how long
+// an engine takes to start or stop; the wait ends a twentieth before the
+// test's own deadline, so the failure still names what it waited on.
+func testWaitEnd(t *testing.T) time.Time {
+	t.Helper()
+	if end, ok := t.Deadline(); ok {
+		return time.Now().Add(time.Until(end) * 19 / 20)
+	}
+	return time.Now().Add(10 * time.Minute) // go test -timeout=0
+}
+
+// testReady is a stand-in engine's readiness stall budget: as long as the
+// test may wait, since a loaded machine starts the stand-in in seconds to a
+// minute. A test of the stall budget sets its own.
+func testReady(t *testing.T) time.Duration {
+	t.Helper()
+	return time.Until(testWaitEnd(t))
+}
+
 // awaitVideo observes op until its status is one of want.
 func awaitVideo(t *testing.T, h *Host, op string, want ...wire.VideoState) wire.VideoObservation {
 	t.Helper()
-	deadline := time.Now().Add(60 * time.Second)
+	deadline := testWaitEnd(t)
 	for {
 		observed := h.VideoServer().Observe(context.Background(), testCaller, op)
 		if slices.Contains(want, observed.Status) {
@@ -785,7 +802,7 @@ func TestVideoEngineStopsAfterTheIdleWindow(t *testing.T) {
 	if acquires, _, _ := leases.counts(); acquires != 1 {
 		t.Fatalf("the engine was reloaded between queued jobs: %d leases", acquires)
 	}
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := testWaitEnd(t)
 	for h.Loaded(testVideoModel) && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -950,7 +967,7 @@ func TestPlaceVideoModelsBindsInPlace(t *testing.T) {
 	if err := CheckVideoModels(context.Background(), programfiles.NewVerifier(programfiles.Options{}), set, places, held.ModelRecord); err != nil {
 		t.Fatal(err)
 	}
-	args, err := held.arguments(41000, recorded)
+	args, err := held.arguments(41000, "", recorded)
 	if err != nil || !slices.Contains(args, want["decoder.safetensors"]) || !slices.Contains(args, want["diffusion.gguf"]) {
 		t.Fatalf("arguments %q, %v", args, err)
 	}
@@ -991,7 +1008,7 @@ func TestPlaceVideoModelsBindsInPlace(t *testing.T) {
 			t.Fatalf("%s is not found by name", s.Name)
 		}
 	}
-	if err := SdCppMaster843WindowsVulkan.valid(); err != nil || len(SdCppMaster843WindowsVulkan.Files) != 21 {
+	if err := reviewedVideoPin().valid(); err != nil || len(reviewedVideoPin().Files) != 21 {
 		t.Fatalf("the reviewed pin: %v", err)
 	}
 }
@@ -1058,43 +1075,26 @@ func TestVideoModelFilesAreHeldWhileTheEngineRuns(t *testing.T) {
 	}
 }
 
-// Condition 12: the engine's output is kept in the provider's own log and
-// never reaches a caller.
+// Condition 12: each line of the engine's output is a record of this
+// provider, the line under output.private alone, never reaching a caller;
+// no engine log file is written (KIT-P2, MODELHOST-V8).
 func TestVideoEngineOutputStaysInTheProvidersLog(t *testing.T) {
 	f := newVideoFixture(t, "--fake-result=fail")
-	h := f.host(t, newFakeLeases(), nil)
+	h, records := f.recordingHost(t, newFakeLeases(), nil)
 	observed := awaitVideo(t, h, startVideo(t, h, videoRequest("job-1")), wire.VideoStateFailed)
 	if strings.Contains(observed.Reason, "engine text") {
 		t.Fatal("engine text reached the caller")
 	}
-	deadline := time.Now().Add(10 * time.Second)
-	for !strings.Contains(readFile(filepath.Dir(f.engine.Log), filepath.Base(f.engine.Log)), "prompt text") && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
+	line := records.await(t, func(r logwire.Record) bool {
+		return r.Msg == "engine output" && strings.Contains(r.Attrs["output.private"], "prompt text")
+	})
+	if line.Level != logwire.LevelInfo || line.Attrs["output.program"] != f.engine.Program || line.Attrs["output.pid"] == "" ||
+		line.Attrs["output.launch"] == "" || line.Attrs["output.stream"] == "" {
+		t.Fatalf("engine record %+v", line)
 	}
-	if !strings.Contains(readFile(filepath.Dir(f.engine.Log), filepath.Base(f.engine.Log)), "prompt text") {
-		t.Fatal("the engine's output was not kept")
-	}
-}
-
-func TestEngineLogRotatesAtItsBound(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "engine.log")
-	l, err := openEngineLog(path, 64)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < 10; i++ {
-		if _, err := l.Write([]byte(strings.Repeat("x", 20))); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := l.Close(); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{path, path + ".1"} {
-		info, err := os.Stat(name)
-		if err != nil || info.Size() > 64 {
-			t.Fatalf("%s: %v", name, err)
-		}
+	records.privateOnly(t, "prompt text")
+	if logs, _ := filepath.Glob(filepath.Join(filepath.Dir(f.engine.Record), "logs", "*")); len(logs) != 0 {
+		t.Fatalf("engine log files %v", logs)
 	}
 }
 
@@ -1108,7 +1108,7 @@ func TestFastWanLaunchesWithFlashAttentionAndTiledDecode(t *testing.T) {
 		where[file.Name] = filepath.Join(models, file.Name)
 	}
 	e := VideoEngine{Set: FastWan22TI2V5B, Arguments: []string{"--diffusion-fa", "-v"}}
-	args, err := e.arguments(41000, where)
+	args, err := e.arguments(41000, "", where)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1125,14 +1125,14 @@ func TestFastWanLaunchesWithFlashAttentionAndTiledDecode(t *testing.T) {
 		t.Fatalf("args %q", args)
 	}
 	e.Arguments = nil
-	if args, err = e.arguments(41000, where); err != nil || count("--diffusion-fa") != 1 || count("--vae-tiling") != 1 {
+	if args, err = e.arguments(41000, "", where); err != nil || count("--diffusion-fa") != 1 || count("--vae-tiling") != 1 {
 		t.Fatalf("args %q, %v", args, err)
 	}
 	// A set passes switches only; a valued option is refused, never dropped.
 	for _, options := range [][]string{{"--max-vram", "12"}, {"--backend", "vulkan0"}, {"-t", "4"}, {"--vae-tile-size", "64x64"}} {
 		valued := e
 		valued.Set.Options = options
-		if _, err := valued.arguments(41000, where); err == nil {
+		if _, err := valued.arguments(41000, "", where); err == nil {
 			t.Fatalf("a set with %q was accepted", options)
 		}
 	}

@@ -73,3 +73,38 @@ func TestRecheckReportsAFileThatNoLongerMatchesWhenQuiet(t *testing.T) {
 		t.Fatalf("lines %q", lines)
 	}
 }
+
+// MODELHOST-L11 with no clock at idle: the re-hash sleeps until the
+// earliest record falls due, a record due now waits only until the person
+// could have left the machine, and a record a pass already took at the same
+// proof does not wake it again.
+func TestRecheckSleepsUntilARecordFallsDue(t *testing.T) {
+	f := trustedVideoFixture(t)
+	h := f.host(t, newFakeLeases(), func(*Options) {})
+	if err := CheckVideoModels(context.Background(), f.engine.Files, f.engine.Set, f.engine.Places, f.engine.ModelRecord); err != nil {
+		t.Fatal(err)
+	}
+	attempted := map[string]time.Time{}
+	h.userIdle = func() time.Duration { return time.Minute }
+	if wait := h.nextRecheck(attempted); wait < recheckAge-time.Hour {
+		t.Fatalf("a fresh record wakes the re-hash in %v", wait)
+	}
+	raw, err := os.ReadFile(f.engine.ModelRecord)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-40 * 24 * time.Hour)
+	record := regexp.MustCompile(`(?m)^proved\t\d+$`).ReplaceAllString(string(raw), "proved\t"+strconv.FormatInt(old.Unix(), 10))
+	if err := os.WriteFile(f.engine.ModelRecord, []byte(record), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if wait := h.nextRecheck(attempted); wait != userIdleFor-time.Minute {
+		t.Fatalf("a due record waits %v while the person used the machine a minute ago", wait)
+	}
+	for _, due := range h.dueRecords(attempted) {
+		attempted[due.record] = due.proved
+	}
+	if wait := h.nextRecheck(attempted); wait < recheckAge-time.Hour {
+		t.Fatalf("a record already taken at its proof wakes the re-hash in %v", wait)
+	}
+}

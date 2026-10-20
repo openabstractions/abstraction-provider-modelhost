@@ -459,7 +459,7 @@ type preloadResult struct {
 
 // preload has the engine evaluate body, the engine request of a prefix.
 func (r *warmRig) preload(body []byte) preloadResult {
-	outcome, reason, tokens := r.warm.evaluate(context.Background(), r.host, inProcessBase, r.client, r.exited, body)
+	outcome, reason, tokens := r.warm.evaluate(context.Background(), r.host, inProcessBase, r.client, r.exited, body, nil)
 	return preloadResult{outcome, reason, tokens}
 }
 

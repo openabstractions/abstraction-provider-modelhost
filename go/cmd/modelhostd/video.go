@@ -12,6 +12,7 @@ import (
 
 	"github.com/openabstractions/abstraction-facade/go/programfiles"
 
+	"github.com/openabstractions/abstraction-provider-kit/go/modelpack"
 	"github.com/openabstractions/abstraction-provider-kit/go/modelplace"
 	"github.com/openabstractions/abstraction-provider-modelhost/go/host"
 	"github.com/openabstractions/abstraction-storage/go/layout"
@@ -61,11 +62,17 @@ func defaultVideoEngineFolder(release string) (string, error) {
 
 // runVideoEngine stages, checks and releases the pinned sd-server folder
 // (video addendum condition 1).
-func runVideoEngine(command, archive, dir, engine, stateDir string, engineArgs []string, stdout io.Writer, fail func(int, string, ...any) int) int {
+func runVideoEngine(command, archive, dir, engine, stateDir string, engineArgs []string, stdout io.Writer, fail func(int, string, ...any) int, refuseInstall func() error) int {
 	if len(engineArgs) > 0 {
 		return fail(2, "--engine-arg belongs to llama-server; serve takes --video-engine-arg")
 	}
 	pin, ok := host.PinnedVideoEngine(runtime.GOOS, runtime.GOARCH)
+	// OA's own build installs from its archive by its own pins, beside the
+	// publisher's; a video launch runs it when its folder proves (ENGINE-E7,
+	// point D).
+	if oa, oaOK := host.PinnedOAVideoEngine(runtime.GOOS, runtime.GOARCH); oaOK && archive != "" && filepath.Base(archive) == oa.Archive {
+		pin, ok = oa, true
+	}
 	switch command {
 	case "install":
 		if !ok {
@@ -73,6 +80,9 @@ func runVideoEngine(command, archive, dir, engine, stateDir string, engineArgs [
 		}
 		if archive == "" {
 			return fail(2, "--archive names the downloaded %s", pin.Archive)
+		}
+		if err := refuseInstall(); err != nil {
+			return fail(1, "%v", err)
 		}
 		state, err := stateFolder(stateDir)
 		if err != nil {
@@ -102,6 +112,11 @@ func runVideoEngine(command, archive, dir, engine, stateDir string, engineArgs [
 			pin, source, target, host.VideoEngineRecord(state, pin))
 		if err != nil {
 			return fail(1, "%v", err)
+		}
+		if oa, _ := host.PinnedOAVideoEngine(runtime.GOOS, runtime.GOARCH); oa.Release == pin.Release {
+			//unchecked: CLI output; the process exit code, not a returned error, already reports the outcome
+			fmt.Fprintf(stdout, "installed OA's sd-server %s at %s; serve launches it for this state folder\n", pin.Release, program)
+			return 0
 		}
 		//unchecked: CLI output; the process exit code, not a returned error, already reports the outcome
 		fmt.Fprintf(stdout, "installed stable-diffusion.cpp %s; pass --video-engine %s\n", pin.Release, program)
@@ -257,6 +272,7 @@ func runModels(args []string, stdout, stderr io.Writer, getenv func(string) stri
 		if err := host.CheckVideoModels(context.Background(), programfiles.NewVerifier(programfiles.Options{}), set, places, record); err != nil {
 			return fail(1, "%v", err)
 		}
+		recordPlacedVideo(set, found, getenv, stderr)
 		for _, f := range set.Files {
 			//unchecked: CLI output; the process exit code, not a returned error, already reports the outcome
 			fmt.Fprintf(stdout, "%s: %s\n", f.Name, found[f.Name])
@@ -333,4 +349,31 @@ func protectModelFolders(root, state string, linkRoots []string, dryRun bool, st
 		return fail(1, "%d set folders were not protected", failed)
 	}
 	return 0
+}
+
+// recordPlacedVideo records each file of set, proved where it was placed,
+// as read by path in OA's model store (provider kit INF-MP16, "Recorded
+// path readers"): sd-server reads it by path, so its plain file stays and
+// no package of it is built, from before its first launch. A store the
+// runtime has not made yet records nothing, with one line.
+func recordPlacedVideo(set host.VideoModelSet, found map[string]string, getenv func(string) string, stderr io.Writer) {
+	logf := func(format string, args ...any) {
+		//unchecked: CLI diagnostics; the install's outcome is its exit code
+		fmt.Fprintln(stderr, "modelhostd models install: "+fmt.Sprintf(format, args...))
+	}
+	dir := modelplace.DefaultModelStore(getenv)
+	if dir == "" {
+		logf("no model store is named; the set's path reads are not recorded")
+		return
+	}
+	l, err := modelpack.OpenLoader(dir, modelpack.LoaderOptions{Name: "modelhost", Profile: "modelhost", Logf: logf})
+	if err != nil {
+		logf("the set's path reads are not recorded: %v", err)
+		return
+	}
+	for _, f := range set.Files {
+		if p := found[f.Name]; p != "" {
+			l.ReadsByPath("sha256:"+f.SHA256, p, f.Size, "sd-server")
+		}
+	}
 }

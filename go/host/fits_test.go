@@ -25,6 +25,10 @@ func TestAnEngineThatDoesNotFitIsNamed(t *testing.T) {
 		if !strings.Contains(err.Error(), "--engine-arg --n-gpu-layers N") || !strings.Contains(err.Error(), "--ctx-size") {
 			t.Fatalf("the refusal names no remedy: %v", err)
 		}
+		// The engine's line stays in its records (KIT-R1, KIT-P2).
+		if strings.Contains(err.Error(), line) {
+			t.Fatalf("the refusal carries the engine's line: %v", err)
+		}
 		if _, released, _ := leases.counts(); len(released) != 1 {
 			t.Fatalf("a load that did not fit released %v, wanted the lease it took", released)
 		}

@@ -13,6 +13,7 @@ import (
 	configwire "github.com/openabstractions/abstraction-config/go/abstraction/config"
 	"github.com/openabstractions/abstraction-facade/go/abstraction/facade/registration"
 	modelservice "github.com/openabstractions/abstraction-model/go/service"
+	"github.com/openabstractions/abstraction-provider-modelhost/go/declaration"
 	resource "github.com/openabstractions/abstraction-resource/go/client"
 	"github.com/openabstractions/abstraction-resource/go/instrument"
 	resourceservice "github.com/openabstractions/abstraction-resource/go/service"
@@ -154,7 +155,7 @@ type fakeObserver struct {
 	cursors []string
 }
 
-func (f *fakeObserver) ObserveTypedContext(ctx context.Context, cursor string, _ int64) (configwire.ConfigObservationV2, error) {
+func (f *fakeObserver) ObserveTypedKeysContext(ctx context.Context, _ []string, cursor string, _ int64) (configwire.ConfigObservationV2, error) {
 	f.mu.Lock()
 	f.cursors = append(f.cursors, cursor)
 	if len(f.answers) > 0 {
@@ -240,7 +241,7 @@ func TestServeDeclarationNamesModelContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(spec.Providers) != 1 || !slices.Equal(spec.Providers[0].ConfigKeys, []string{modelContextKey}) {
+	if len(spec.Providers) != 1 || !slices.Equal(spec.Providers[0].ConfigKeys, declaration.ChatConfigKeys()) {
 		t.Fatalf("provider facets %+v", spec.Providers)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	logstore "github.com/openabstractions/abstraction-logging/go/service/store"
 	"io"
 	"log/slog"
 	"os"
@@ -14,15 +15,17 @@ import (
 	"github.com/openabstractions/abstraction-facade/go-core/bootstrap"
 	facade "github.com/openabstractions/abstraction-facade/go-core/go/abstraction/facade"
 	"github.com/openabstractions/abstraction-facade/go-core/resolution"
+	facadeclient "github.com/openabstractions/abstraction-facade/go/client"
 	identity "github.com/openabstractions/abstraction-identity"
 	"github.com/openabstractions/abstraction-identity/listen"
 	logging "github.com/openabstractions/abstraction-logging/go"
 	"github.com/openabstractions/abstraction-logging/go/service"
+	"github.com/openabstractions/abstraction-logging/go/service/diagnostics"
 )
 
-type hostLogRecords chan logging.Record
+type hostLogRecords chan logstore.Record
 
-func (r hostLogRecords) Write(record logging.Record) error { r <- record; return nil }
+func (r hostLogRecords) Write(record logstore.Record) error { r <- record; return nil }
 
 func TestHostOwnsAdoptedDiagnosticsThroughCloseAndFailedConstruction(t *testing.T) {
 	if runtime.GOOS == "darwin" {
@@ -66,10 +69,13 @@ func TestHostOwnsAdoptedDiagnosticsThroughCloseAndFailedConstruction(t *testing.
 		var adopted *logging.Handler
 		closes := 0
 		open := func(program string) (slog.Handler, func()) {
-			handler, closeDiagnostics := logging.ResolveDiagnostics(program, io.Discard, func(ctx context.Context, program string) (*logging.Handler, error) {
-				var err error
-				adopted, err = logging.ResolveVerified(ctx, program, selected.Endpoint, selected.Server)
-				return adopted, err
+			handler, closeDiagnostics := diagnostics.ResolveDiagnostics(program, io.Discard, func(ctx context.Context, program string) (*logging.Handler, error) {
+				handler := logging.NewDefaultHandler(&logging.Options{Program: program, Machine: facadeclient.NewVerified(selected.Endpoint, selected.Server)})
+				if err := handler.Check(ctx); err != nil {
+					return nil, err
+				}
+				adopted = handler
+				return adopted, nil
 			})
 			return handler, func() { closes++; closeDiagnostics() }
 		}
@@ -93,7 +99,7 @@ func TestHostOwnsAdoptedDiagnosticsThroughCloseAndFailedConstruction(t *testing.
 				if record.Msg != "owned host diagnostics" {
 					t.Fatalf("record %+v", record)
 				}
-			case <-time.After(5 * time.Second):
+			case <-time.After(time.Until(testWaitEnd(t))):
 				t.Fatal("owner close did not drain accepted record")
 			}
 		}
@@ -104,7 +110,7 @@ func TestHostOwnsAdoptedDiagnosticsThroughCloseAndFailedConstruction(t *testing.
 			t.Fatalf("lifetime %d left async handler open: %v", iteration, err)
 		}
 		// Close returns only after the admitted queue's worker has joined.
-		closed, cancelClosed := context.WithTimeout(context.Background(), time.Second)
+		closed, cancelClosed := context.WithDeadline(context.Background(), testWaitEnd(t))
 		if _, err := adopted.Close(closed); err != nil {
 			t.Fatalf("lifetime %d worker not joined: %v", iteration, err)
 		}

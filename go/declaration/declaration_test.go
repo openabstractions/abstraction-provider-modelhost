@@ -4,6 +4,7 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -22,15 +23,20 @@ func TestBuildConfiguredFacts(t *testing.T) {
 	if len(got.Engines) != 1 || got.Engines[0].Version != "" || len(got.Recipes) != 1 || got.Recipes[0].Objects[0].Object != "object" {
 		t.Fatalf("facts: %+v", got)
 	}
-	// Every command that declares a chat facet names the key its loads read.
-	if len(got.ConfigKeys) != 1 || got.ConfigKeys[0] != ContextKey {
+	// Every command that declares a chat facet names the keys the model host reads.
+	if !slices.Equal(got.ConfigKeys, ChatConfigKeys()) {
 		t.Fatalf("chat facet config keys %v", got.ConfigKeys)
 	}
 	video := facet
 	video.Services = []string{"abstraction.inference/video@1"}
 	video.ConfigKeys = []string{ContextKey}
-	if spec, err := Build("configured-program", video, "", nil); err != nil || len(spec.Providers[0].ConfigKeys) != 0 {
+	spec, err = Build("configured-program", video, "", nil)
+	if err != nil || len(spec.Providers[0].ConfigKeys) != 0 {
 		t.Fatalf("video-only facet config keys %+v %v", spec.Providers, err)
+	}
+	// A facet that serves video names the sdcpp engine.
+	if e := spec.Providers[0].Engines; len(e) != 1 || e[0].ID != "sdcpp" {
+		t.Fatalf("video engine facts %+v", e)
 	}
 	got.Arguments[0] = "changed"
 	if facet.Arguments[0] != "serve" {

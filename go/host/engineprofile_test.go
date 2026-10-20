@@ -21,8 +21,8 @@ func profileCatalog(use modelwire.CatalogUse) modelwire.FitResult {
 	return modelservice.FitCatalog(context.Background(), use, modelservice.CatalogSources{Pool: func(context.Context) (int64, error) { return 0, nil }, Served: func(context.Context, string) ([]modelservice.ServedFamily, error) { return nil, nil }})
 }
 
-// The production profile keeps 32k per slot in two non-unified resident
-// slots. Transport, placement and MTP stay under the existing launch owner.
+// The production profile keeps the model's trained context in non-unified
+// resident slots; with the machine's memory unknown that is one slot. Transport, placement and MTP stay under the existing launch owner.
 func TestEngineProfileProductionArgumentsGolden(t *testing.T) {
 	testEngineProfileArgumentsGolden(t, true)
 }
@@ -34,16 +34,10 @@ func TestEngineProfileAutomaticSlotsArgumentsGolden(t *testing.T) {
 
 func TestEngineProfileProductionKeepsTwoResidentSlots(t *testing.T) {
 	p := engineProfiles["qwen3.6-35b-a3b"]
-	if p.SlotContext != slotContextDivided || measuredSlots("qwen3.6-35b-a3b") != 2 {
+	plan, _ := modelservice.PlanContext("qwen3.6-35b-a3b", 128<<30, 0)
+	if p.SlotContext != slotContextDivided || plan.Slots != 2 || plan.Context != 262144 {
 		t.Fatalf("production resident profile %+v", p)
 	}
-}
-
-// measuredSlots is the conversation slots family's plan keeps when the
-// machine's memory is unknown: the measured startup profile.
-func measuredSlots(family string) int {
-	plan, _ := modelservice.PlanContext(family, 0, 0)
-	return plan.Slots
 }
 
 // The adapter maps the model owner's plan onto llama.cpp flags from profile
@@ -77,8 +71,8 @@ func TestEngineProfileAdapterFollowsContextPlan(t *testing.T) {
 		// 262144 fits once and not twice: raising context drops to one slot.
 		{"chosen-one-slot", 36 << 30, 262144, "262144", "1", 1, 1536 + 7*584, "7", "1536"},
 		{"chosen-two-slots", 36 << 30, 131072, "262144", "2", 2, 1536 + 12*2*324, "12", "1536"},
-		// Unknown memory keeps the measured profile.
-		{"unknown-memory", 0, 0, "65536", "2", 2, 1536 + 16*2*129, "16", "1536"},
+		// Unknown memory serves the trained context in one slot (ruling BB).
+		{"unknown-memory", 0, 0, "262144", "1", 1, 1536 + 7*584, "7", "1536"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var asked string
@@ -153,11 +147,14 @@ func testEngineProfileArgumentsGolden(t *testing.T, resident bool) {
 		t.Fatal(err)
 	}
 	want := []string{"--model", object.Path, "--host", endpoint.Path, "--no-webui", "--alias", "tiny:1b", "--no-mmap", "--ctx-size", "32768"}
+	checkpoints := "16"
 	if resident {
-		want[len(want)-1] = "65536"
-		want = append(want, "--parallel", "2")
+		// Unknown memory: the trained context in one resident slot.
+		want[len(want)-1] = "262144"
+		want = append(want, "--parallel", "1")
+		checkpoints = "7"
 	}
-	want = append(want, "--spec-type", "draft-mtp", "--spec-draft-n-max", "3", "--cache-ram", "1536", "--ctx-checkpoints", "16")
+	want = append(want, "--spec-type", "draft-mtp", "--spec-draft-n-max", "3", "--cache-ram", "1536", "--ctx-checkpoints", checkpoints)
 	if resident {
 		want = append(want, "--slot-prompt-similarity", "0")
 	}
@@ -166,8 +163,8 @@ func testEngineProfileArgumentsGolden(t *testing.T, resident bool) {
 		t.Fatalf("production arguments\n got %q\nwant %q", args, want)
 	}
 	slots := h.engines[h.hosts["tiny:1b"]].cacheSlots
-	if resident && (slots == nil || len(slots.slots) != 2) {
-		t.Fatal("resident profile did not activate two provider slots")
+	if resident && (slots == nil || len(slots.slots) != 1) {
+		t.Fatal("resident profile did not activate its provider slot")
 	}
 	if !resident && slots != nil {
 		t.Fatal("automatic-slot profile pinned provider slots")
@@ -185,22 +182,26 @@ func TestEngineProfileSelectionAndForecast(t *testing.T) {
 		embeddings bool
 		args       []string
 		mib        int64
+		// checkpoints is --ctx-checkpoints: 7 of 584 MiB fit the 4 GiB cap
+		// of a 262144-token slot.
+		checkpoints string
 	}{
-		// Curated: 1536 MiB cache plus 16 checkpoints of 64 MiB and 2080
-		// bytes per token of each slot's window. Unknown: the default
+		// Curated: 1536 MiB cache plus up to 16 checkpoints of 64 MiB and
+		// 2080 bytes per token of each slot's window, 4 GiB at most per slot;
+		// each conversation holds the trained 262144 tokens. Unknown: the default
 		// profile's 1024 MiB and two flat 128-MiB checkpoints per slot.
-		{"catalogue", defaultProofSource{proof: proof, current: true}, false, nil, 1536 + 16*2*129},
-		{"unknown", legacyDefaultSource{}, false, nil, 1024 + 2*4*128},
-		{"embedding", defaultProofSource{proof: proof, current: true}, true, nil, 0},
-		{"parallel", defaultProofSource{proof: proof, current: true}, false, []string{"-np", "8"}, 1536 + 16*8*73},
-		{"explicit-one", defaultProofSource{proof: proof, current: true}, false, []string{"--parallel", "1"}, 1536 + 16*129},
-		{"unknown-explicit-two", legacyDefaultSource{}, false, []string{"--parallel", "2"}, 1024 + 2*2*128},
-		{"automatic", defaultProofSource{proof: proof, current: true}, false, []string{"--parallel", "-1"}, 1536 + 16*4*129},
-		{"explicit-two", defaultProofSource{proof: proof, current: true}, false, []string{"--parallel", "2"}, 1536 + 16*2*129},
-		{"explicit-context", defaultProofSource{proof: proof, current: true}, false, []string{"--ctx-size", "4096"}, 1536 + 16*4*73},
-		{"explicit-unified", defaultProofSource{proof: proof, current: true}, false, []string{"--kv-unified"}, 1536 + 16*4*129},
-		{"explicit-pair", defaultProofSource{proof: proof, current: true}, false, []string{"--parallel", "2", "--ctx-size", "65536"}, 1536 + 16*2*129},
-		{"different-pair", defaultProofSource{proof: proof, current: true}, false, []string{"--parallel", "2", "--ctx-size", "4096"}, 1536 + 16*2*69},
+		{"catalogue", defaultProofSource{proof: proof, current: true}, false, nil, 1536 + 7*584, "7"},
+		{"unknown", legacyDefaultSource{}, false, nil, 1024 + 2*4*128, "2"},
+		{"embedding", defaultProofSource{proof: proof, current: true}, true, nil, 0, "0"},
+		{"parallel", defaultProofSource{proof: proof, current: true}, false, []string{"-np", "8"}, 1536 + 7*8*584, "7"},
+		{"explicit-one", defaultProofSource{proof: proof, current: true}, false, []string{"--parallel", "1"}, 1536 + 7*584, "7"},
+		{"unknown-explicit-two", legacyDefaultSource{}, false, []string{"--parallel", "2"}, 1024 + 2*2*128, "2"},
+		{"automatic", defaultProofSource{proof: proof, current: true}, false, []string{"--parallel", "-1"}, 1536 + 7*4*584, "7"},
+		{"explicit-two", defaultProofSource{proof: proof, current: true}, false, []string{"--parallel", "2"}, 1536 + 7*2*584, "7"},
+		{"explicit-context", defaultProofSource{proof: proof, current: true}, false, []string{"--ctx-size", "4096"}, 1536 + 16*4*73, "16"},
+		{"explicit-unified", defaultProofSource{proof: proof, current: true}, false, []string{"--kv-unified"}, 1536 + 7*4*584, "7"},
+		{"explicit-pair", defaultProofSource{proof: proof, current: true}, false, []string{"--parallel", "2", "--ctx-size", "65536"}, 1536 + 16*2*129, "16"},
+		{"different-pair", defaultProofSource{proof: proof, current: true}, false, []string{"--parallel", "2", "--ctx-size", "4096"}, 1536 + 16*2*69, "16"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &Host{options: Options{Source: tc.source, Engine: Engine{Embeddings: tc.embeddings, Arguments: tc.args}}}
@@ -210,7 +211,7 @@ func TestEngineProfileSelectionAndForecast(t *testing.T) {
 			if err != nil || amount != object.Size+tc.mib*(1<<20) {
 				t.Fatalf("lease=%d err=%v recipe=%+v", amount, err, recipe)
 			}
-			want := []string{"--cache-ram", "1536", "--ctx-checkpoints", "16"}
+			want := []string{"--cache-ram", "1536", "--ctx-checkpoints", tc.checkpoints}
 			if _, unknown := tc.source.(legacyDefaultSource); unknown {
 				want = []string{"--cache-ram", "1024", "--ctx-checkpoints", "2"}
 			}
@@ -218,8 +219,9 @@ func TestEngineProfileSelectionAndForecast(t *testing.T) {
 				want = []string{"--cache-ram", "0", "--ctx-checkpoints", "0"}
 			}
 			wantResident := 0
-			if tc.name == "catalogue" || tc.name == "explicit-two" || tc.name == "explicit-pair" {
-				wantResident = 2
+			if tc.name == "catalogue" || tc.name == "explicit-one" {
+				// Unknown memory plans the trained context in one slot.
+				wantResident = 1
 				// A pinned slot never loads another partition's parked prompt.
 				want = append(want, "--slot-prompt-similarity", "0")
 			}
@@ -289,9 +291,6 @@ func TestEngineProfileFamiliesAreCatalogued(t *testing.T) {
 // private Need formula.
 func TestEngineProfileStartupWithinFitNeed(t *testing.T) {
 	const family = "qwen3.6-35b-a3b"
-	if measuredSlots(family) != 2 {
-		t.Fatal("startup facts need a new slot measurement")
-	}
 	weightsMiB := int64(21270 + 516)
 	kvMiB := int64(1280 + 128) // Main KV across both slots plus one draft KV.
 	recurrentMiB := int64(503)

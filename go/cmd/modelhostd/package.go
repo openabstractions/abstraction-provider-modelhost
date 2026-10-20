@@ -1,0 +1,292 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/openabstractions/abstraction-facade/go/programfiles"
+	"github.com/openabstractions/abstraction-identity/listen"
+	"github.com/openabstractions/abstraction-provider-kit/go/abstraction/provider/engine"
+	"github.com/openabstractions/abstraction-provider-kit/go/engineproc"
+	"github.com/openabstractions/abstraction-provider-kit/go/providerhost"
+	resource "github.com/openabstractions/abstraction-resource/go/client"
+	"github.com/openabstractions/abstraction-resource/go/holder"
+	loan "github.com/openabstractions/abstraction-storage/go/abstraction/storage/loan"
+
+	"github.com/openabstractions/abstraction-provider-modelhost/go/host"
+	"github.com/openabstractions/abstraction-provider-modelhost/go/service"
+)
+
+const packageUsage = `Usage: modelhostd serve-package --endpoint NAME --package DIR [options]
+
+Serves one engine package whose binding is oa-ipc (provider kit KIT-PK4).
+The package folder holds oa-engine.json and one folder per build,
+os-arch-backend. modelhostd installs this platform's build into its state
+folder, proved against the manifest's pins and read-only to the account,
+then serves the contracts the manifest lists on --endpoint for the
+designated runtimes. A call starts the engine under a lease of the
+manifest's device (memory for cpu, npu:0 for npu, card:0 for gpu) with its
+endpoint as oa-endpoint:<N>, the only handle it inherits; the engine opens
+no port.
+
+A package served from a folder is a developer's build. Only the isolated
+runtime "openabstractions engine check" starts serves one; every other
+runtime refuses its declaration with engine-package:by-path (MODELHOST-P1).
+
+  --endpoint NAME          this provider's endpoint
+  --package DIR            the engine package folder (absolute)
+  --runtime-program PATH   a designated runtime, repeatable
+  --state DIR              this provider's state folder
+  --resource NAME          the resource the engine leases
+  --resource-endpoint E    the runtime's resource service
+  --idle DURATION          stop the engine after this long unused; default 5m
+  --wait DURATION          how long holders have to yield; default 1m
+  --ready DURATION         the engine's readiness bound; default 3m
+  --memory-limit BYTES     the engine job's per-process memory limit
+  --part ROLE=PATH         the model's part file for {part:ROLE}, repeatable
+  --lend ROLE=MODEL        lend ROLE from model residency's MODEL manifest,
+                           repeatable; a failed loan falls back to --part
+  --residency-endpoint E   model residency's loan@1 endpoint
+  --residency-program P    model residency's program, the lender trusted
+  --option NAME=VALUE      fills {option:NAME}, repeatable
+`
+
+// packageContentLimit bounds one upload into this provider's content store.
+const packageContentLimit = 16 << 20
+
+func runServePackage(args []string, stdout, stderr io.Writer, getenv func(string) string) int {
+	if wantsHelp(args) {
+		if _, err := io.WriteString(stdout, packageUsage); err != nil {
+			return 1
+		}
+		return 0
+	}
+	fs := flag.NewFlagSet("serve-package", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	//unchecked: usage text on a help/error path
+	fs.Usage = func() { fmt.Fprint(stderr, packageUsage) }
+	endpoint := fs.String("endpoint", "", "")
+	dir := fs.String("package", "", "")
+	var runtimePrograms repeated
+	fs.Var(&runtimePrograms, "runtime-program", "")
+	stateDir := fs.String("state", "", "")
+	resourceName := fs.String("resource", "", "")
+	resourceEndpoint := fs.String("resource-endpoint", getenv("ABSTRACTION_RESOURCE_ENDPOINT"), "")
+	idle := fs.Duration("idle", host.DefaultIdle, "")
+	wait := fs.Duration("wait", host.DefaultWait, "")
+	ready := fs.Duration("ready", host.DefaultReady, "")
+	memoryLimit := fs.Uint64("memory-limit", 0, "")
+	var partFiles, lent, optionValues repeated
+	fs.Var(&partFiles, "part", "")
+	fs.Var(&lent, "lend", "")
+	fs.Var(&optionValues, "option", "")
+	residencyEndpoint := fs.String("residency-endpoint", "", "")
+	residencyProgram := fs.String("residency-program", "", "")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	fail := func(status int, format string, a ...any) int {
+		//unchecked: CLI output; the exit status carries the outcome
+		fmt.Fprintf(stderr, "modelhostd serve-package: "+format+"\n", a...)
+		return status
+	}
+	if *endpoint == "" || *dir == "" || fs.NArg() != 0 {
+		return fail(2, "--endpoint and --package are required")
+	}
+	address, err := serveEndpoint(*endpoint)
+	if err != nil {
+		return fail(2, "%v", err)
+	}
+	programs, err := trustedRuntimePrograms(runtimePrograms)
+	if err != nil {
+		return fail(2, "%v", err)
+	}
+	leaseEndpoint := *resourceEndpoint
+	if leaseEndpoint == "" {
+		leaseEndpoint, err = runtimeEndpoint(getenv, "ABSTRACTION_RESOURCE_ENDPOINT", "resource-table-v1")
+		if err != nil {
+			return fail(1, "resource endpoint: %v", err)
+		}
+	}
+	pkg, err := host.OpenIPCPackage(*dir, runtime.GOOS, runtime.GOARCH)
+	if err != nil {
+		return fail(2, "%v", err)
+	}
+	parts := map[string]host.PartSource{}
+	for _, v := range partFiles {
+		role, file, ok := strings.Cut(v, "=")
+		if !ok || role == "" || !filepath.IsAbs(file) {
+			return fail(2, "--part %q is not ROLE=ABSOLUTE-PATH", v)
+		}
+		source := parts[role]
+		source.Path = filepath.Clean(file)
+		parts[role] = source
+	}
+	for _, v := range lent {
+		role, model, ok := strings.Cut(v, "=")
+		if !ok || role == "" || model == "" {
+			return fail(2, "--lend %q is not ROLE=MODEL", v)
+		}
+		source := parts[role]
+		source.Model = model
+		parts[role] = source
+	}
+	options := map[string]string{}
+	for _, v := range optionValues {
+		name, value, ok := strings.Cut(v, "=")
+		if !ok || name == "" {
+			return fail(2, "--option %q is not NAME=VALUE", v)
+		}
+		options[name] = value
+	}
+	for _, role := range pkg.RequiredParts() {
+		if _, ok := parts[role]; !ok {
+			return fail(2, "the engine package %s needs its %s part: give --part or --lend", pkg.Name(), role)
+		}
+	}
+	var borrowing loan.Borrowing
+	if len(lent) > 0 {
+		if *residencyEndpoint == "" || *residencyProgram == "" {
+			return fail(2, "--lend needs --residency-endpoint and --residency-program")
+		}
+		if borrowing, err = host.ResidencyBorrowing(*residencyEndpoint, *residencyProgram, 30*time.Second); err != nil {
+			return fail(1, "model residency: %v", err)
+		}
+	}
+	amount := pkg.LaunchAmount(parts)
+	if amount <= 0 {
+		return fail(2, "the engine package %s states no positive amount to lease: give resources.base or its parts' files", pkg.Name())
+	}
+	state, err := stateFolder(*stateDir)
+	if err != nil {
+		return fail(1, "state folder: %v", err)
+	}
+	handler, closeDiagnostics := resolvedDiagnostics("modelhostd")
+	defer closeDiagnostics()
+	logger := slog.New(handler)
+	report := func(err error) {
+		//unchecked: diagnostics have no return path
+		fmt.Fprintf(stderr, "modelhostd: %v\n", err)
+	}
+
+	// The build is installed in this provider's engine folder and proved
+	// there; every start proves and holds it again (INF-F1..F4).
+	files := programfiles.NewVerifier(programfiles.Options{})
+	root, record := pkg.InstallRoot(state), pkg.InstallRecord(state)
+	if err := os.MkdirAll(filepath.Dir(record), 0o700); err != nil {
+		return fail(1, "%v", err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	tree, err := pkg.Install(ctx, files, root, record)
+	if err != nil {
+		return fail(1, "install: %v", err)
+	}
+	logger.Info("engine package installed", "engine", pkg.Name(), "release", pkg.Pin.Release, "build", pkg.BuildFolder, "folder", root)
+
+	temp := filepath.Join(state, "package-temp", pkg.Name())
+	if err := os.MkdirAll(temp, 0o700); err != nil {
+		return fail(1, "%v", err)
+	}
+	launches, err := host.NewIPCEngine(host.IPCEngineOptions{Package: pkg, Tree: tree, Files: files, Temp: temp,
+		Logger: logger, Ready: *ready, MemoryLimit: *memoryLimit, Exited: engineExitReport(stderr, logger),
+		Report: report, Watch: 30 * time.Second, Parts: parts, Options: options, Borrowing: borrowing})
+	if err != nil {
+		return fail(2, "%v", err)
+	}
+	content, err := providerhost.NewDesignatedContent("modelhost-package-content", filepath.Join(state, "package-content", pkg.Name()),
+		filepath.Join(state, "package-content-"+pkg.Name()+".json"), programs, packageContentLimit)
+	if err != nil {
+		return fail(1, "%v", err)
+	}
+	defer content.Component.Close()
+	relay := &service.IPCRelay{Package: pkg, Launcher: launches, Content: content, Runtimes: programs, OnError: report,
+		Amount: amount}
+	name := *resourceName
+	if name == "" {
+		name = packageResource(pkg.Manifest)
+	}
+	leases := resource.NewWithTransport(listen.FrameClient{Endpoint: leaseEndpoint})
+	h, err := holder.New(holder.Options{Leases: leases, Resource: name, Idle: *idle, Wait: *wait,
+		InFlight: relay.InFlight, OnError: report, Label: func(string) string { return pkg.Name() },
+		// A launch leases at least what it measured at its last load
+		// (resource RES-L9): the stated amount covers its weights alone.
+		Needs: host.NewPackageNeeds(state, pkg, parts, options, report)})
+	if err != nil {
+		return fail(2, "%v", err)
+	}
+	relay.Holder = h
+	// A developer's package by path runs only on engine check's isolated
+	// runtime, which alone declares one (architect ruling 48.4).
+	logger.Info("engine package served by path for engine check", "engine", pkg.Name(), "publisher", pkg.Manifest.Publisher, "package", *dir)
+	if err := service.ListenIPCRelay(relay); err != nil {
+		return fail(1, "%v", err)
+	}
+	holderDone := make(chan struct{})
+	go func() {
+		defer close(holderDone)
+		h.Run(ctx)
+	}()
+	//unchecked: CLI output
+	fmt.Fprintf(stdout, "modelhostd serving %v of the engine package %s on %s\n", pkg.Manifest.Serves, pkg.Name(), address)
+	serveErr := relay.Serve(ctx)
+	if err := errors.Join(serveErr, stopPackageHolder(stop, holderDone, h, pkg.Name())); err != nil {
+		return fail(1, "%v", err)
+	}
+	return 0
+}
+
+// stopPackageHolder gives Close and the background Run one shared bound. A
+// delayed observer cannot postpone the attempt to stop the exact resident.
+func stopPackageHolder(stop context.CancelFunc, runDone <-chan struct{}, h *holder.Holder, name string) error {
+	timer := time.NewTimer(engineproc.StopWithin)
+	defer timer.Stop()
+	stop()
+	closeDone := make(chan error, 1)
+	go func() {
+		h.Close()
+		if lease, _ := h.Snapshot(name); lease != "" {
+			closeDone <- fmt.Errorf("the engine package %s's lease is still held after shutdown", name)
+			return
+		}
+		closeDone <- nil
+	}()
+
+	var closeErr error
+	for runDone != nil || closeDone != nil {
+		select {
+		case <-runDone:
+			runDone = nil
+		case closeErr = <-closeDone:
+			closeDone = nil
+		case <-timer.C:
+			return errors.Join(closeErr, fmt.Errorf("the engine package %s's holder shutdown was not confirmed within the stop budget", name))
+		}
+	}
+	return closeErr
+}
+
+// packageResource is the resource a package's launch leases by its device:
+// memory for a cpu engine, the first NPU for an npu engine and the first card
+// for a gpu engine (RES-L9; facade FAC-R3).
+func packageResource(m *engine.EngineManifest) string {
+	if m.Resources != nil {
+		switch m.Resources.Device {
+		case engine.ProcessorCPU:
+			return "memory"
+		case engine.ProcessorNpu:
+			return "npu:0"
+		}
+	}
+	return host.DefaultResource
+}

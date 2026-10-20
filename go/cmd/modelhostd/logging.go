@@ -8,10 +8,11 @@ import (
 
 	inference "github.com/openabstractions/abstraction-inference/go"
 	logging "github.com/openabstractions/abstraction-logging/go"
+	"github.com/openabstractions/abstraction-logging/go/service/diagnostics"
 )
 
 func resolvedDiagnostics(program string) (slog.Handler, func()) {
-	return logging.ResolveDiagnostics(program, os.Stderr, logging.Resolve)
+	return diagnostics.ResolveDiagnostics(program, os.Stderr, logging.Resolve)
 }
 
 var cacheOperationName = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)

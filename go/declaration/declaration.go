@@ -23,6 +23,24 @@ const ProviderName = "modelhost"
 // architect decision D, 2026-11-08).
 const ContextKey = "model_context"
 
+// PromptCachePersistKey and PromptCacheMaxUseKey are the person's Faster
+// replies settings: whether the persisted prompt cache keeps conversations,
+// and its size (ruling 14 of 2026-11-24). PromptCacheClearKey is Clear: each
+// new token the Panel writes clears the account's prompt cache once
+// (batch-2 ruling of 2026-12-05, item 3). A facet that serves chat names
+// them beside ContextKey, and the model host reads them live.
+const (
+	PromptCachePersistKey = "prompt_cache_persist"
+	PromptCacheMaxUseKey  = "prompt_cache_max_use"
+	PromptCacheClearKey   = "prompt_cache_clear"
+)
+
+// ChatConfigKeys are the configuration keys a facet that serves chat names,
+// and the only keys the installed model host reads.
+func ChatConfigKeys() []string {
+	return []string{ContextKey, PromptCachePersistKey, PromptCacheMaxUseKey, PromptCacheClearKey}
+}
+
 // chatContract is the service whose loads read ContextKey.
 const chatContract = "abstraction.inference/chat@1"
 
@@ -35,14 +53,23 @@ func ReadsContext(facet registration.ProviderFacet) bool {
 
 var logicalEndpoint = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,63}$`)
 
+// videoContract is the service the sd-server engine serves.
+const videoContract = "abstraction.inference/video@1"
+
 // Facts reports exact configured model/engine associations. An empty engine
-// configuration leaves selection unknown. Version and installed state remain
-// unknown even when configuration names an engine executable.
+// configuration leaves the chat selection unknown. A facet that serves video
+// names the sdcpp engine, so the runtime has an engine to show the binding
+// its description states on. Version and installed state remain unknown
+// even when configuration names an engine executable.
 func Facts(facet registration.ProviderFacet, engine string, models []Model) ([]registration.EngineFact, []registration.ModelRecipe) {
-	if engine == "" {
-		return nil, nil
+	var engines []registration.EngineFact
+	if slices.Contains(facet.Services, videoContract) {
+		engines = append(engines, registration.EngineFact{ID: "sdcpp", Name: "stable-diffusion.cpp"})
 	}
-	engines := []registration.EngineFact{{ID: "llamacpp", Name: "llama.cpp"}}
+	if engine == "" {
+		return engines, nil
+	}
+	engines = append([]registration.EngineFact{{ID: "llamacpp", Name: "llama.cpp"}}, engines...)
 	var recipes []registration.ModelRecipe
 	for _, model := range models {
 		var modalities []string
@@ -64,7 +91,7 @@ func Facts(facet registration.ProviderFacet, engine string, models []Model) ([]r
 // The facet carries the logical endpoint and literal activation arguments as
 // separate fields; no endpoint token or argument is interpreted here. Existing
 // facts are rebuilt from this configuration, while other metadata is preserved.
-// A facet that serves chat names ContextKey whichever command declared it:
+// A facet that serves chat names ChatConfigKeys whichever command declared it:
 // `modelhostd declare` and the runtime's `models host`, which Setup runs.
 func Build(program string, facet registration.ProviderFacet, engine string, models []Model) (spec registration.RegistrationSpec, err error) {
 	defer func() {
@@ -89,7 +116,7 @@ func Build(program string, facet registration.ProviderFacet, engine string, mode
 	facet.Engines, facet.Recipes = nil, nil
 	facet.ConfigKeys = nil
 	if ReadsContext(facet) {
-		facet.ConfigKeys = []string{ContextKey}
+		facet.ConfigKeys = ChatConfigKeys()
 	}
 	raw := registration.EncodeProviderFacet(&facet)
 	copy, err := registration.DecodeProviderFacet(raw)

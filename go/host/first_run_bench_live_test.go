@@ -83,7 +83,7 @@ func TestLiveFirstRunRankOneBench(t *testing.T) {
 		Models: []Model{{Name: name, Store: "live", Object: "rank-one"}},
 		Engine: Engine{Program: program, Pin: pin, Record: EngineRecord(state, pin),
 			Arguments: args, Sockets: sockets, MemoryLimit: 48 << 30,
-			Ready: 10 * time.Minute, Stderr: log},
+			Ready: 10 * time.Minute, tap: log},
 		Source: fakeSource{objects: map[string]Object{"live/rank-one": {
 			Store: "live", ID: "rank-one", Path: model, File: filepath.Base(model),
 			Family: "qwen35moe", Size: info.Size()}}},

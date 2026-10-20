@@ -24,12 +24,36 @@ type slowObserver struct {
 	mu      sync.Mutex
 	answers []configwire.ConfigObservationV2
 	stop    chan struct{}
+	// drained, when set, receives once an Observe finds no answer left:
+	// the watch has acted on the last answer and asks again.
+	drained chan struct{}
+}
+
+// waitEnd is when a wait for an event the test caused gives up: a second
+// before the test's deadline, and at most a minute from now.
+func waitEnd(t *testing.T) time.Time {
+	t.Helper()
+	end := time.Now().Add(time.Minute)
+	if deadline, ok := t.Deadline(); ok && deadline.Add(-time.Second).Before(end) {
+		end = deadline.Add(-time.Second)
+	}
+	return end
+}
+
+func (s *slowObserver) ObserveKeys(_ []string, cursor string, wait int64) (configwire.ConfigObservationV2, error) {
+	return s.Observe(cursor, wait)
 }
 
 func (s *slowObserver) Observe(string, int64) (configwire.ConfigObservationV2, error) {
 	s.mu.Lock()
 	if len(s.answers) == 0 {
 		s.mu.Unlock()
+		if s.drained != nil {
+			select {
+			case s.drained <- struct{}{}:
+			default:
+			}
+		}
 		<-s.stop
 		return configwire.ConfigObservationV2{Outcome: configwire.ObservationOutcomeV2Unchanged}, nil
 	}
@@ -116,18 +140,18 @@ func serveObserver(t *testing.T, handler configwire.ConfigObserverV2) *configcli
 		}
 	}()
 	t.Cleanup(func() { cancel(); listener.Close(); <-done; calls.Wait() })
-	return configclient.New(endpoint)
+	return configclient.NewWithTransport(listen.FrameClient{Endpoint: endpoint})
 }
 
 // The watch's client waits out an observation longer than the config
-// client's two-second default, and the change it reports reaches the model
+// client's default call budget, and the change it reports reaches the model
 // owner's reload. Before 2026-11-10 the watch used that default, every
 // observation ended in "context deadline exceeded", and no change arrived.
 func TestContextWatchDeliversAChangeSlowerThanTheClientDefault(t *testing.T) {
 	saved := contextWatchWait
 	contextWatchWait = 4 * time.Second
 	t.Cleanup(func() { contextWatchWait = saved })
-	delay := configclient.DefaultTimeout + 500*time.Millisecond
+	delay := listen.DefaultFrameTimeout + 500*time.Millisecond
 	snapshot := func(values map[string]string) *configwire.ReadResult { r := contextRead(values); return &r }
 	observer := &slowObserver{delay: delay, stop: make(chan struct{}), answers: []configwire.ConfigObservationV2{
 		{Outcome: configwire.ObservationOutcomeV2Changed, Cursor: "1", Snapshot: snapshot(map[string]string{})},
@@ -136,7 +160,7 @@ func TestContextWatchDeliversAChangeSlowerThanTheClientDefault(t *testing.T) {
 	config := serveObserver(t, observer)
 	t.Cleanup(func() { close(observer.stop) })
 
-	// The plain client modelhostd discovers derives its observation limit
+	// The plain client modelhostd binds derives its observation limit
 	// from the wait (config CFG-W12).
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -154,7 +178,7 @@ func TestContextWatchDeliversAChangeSlowerThanTheClientDefault(t *testing.T) {
 		if family != "qwen3.6-35b-a3b" {
 			t.Fatalf("changed %q", family)
 		}
-	case <-time.After(20 * time.Second):
+	case <-time.After(time.Until(waitEnd(t))):
 		cancel()
 		<-done
 		mu.Lock()
@@ -180,7 +204,7 @@ type failingObserver struct {
 	calls int
 }
 
-func (f *failingObserver) ObserveTypedContext(context.Context, string, int64) (configwire.ConfigObservationV2, error) {
+func (f *failingObserver) ObserveTypedKeysContext(context.Context, []string, string, int64) (configwire.ConfigObservationV2, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
@@ -257,7 +281,7 @@ func TestContextWatchResumesAfterFailures(t *testing.T) {
 
 type observerFunc func(context.Context, string, int64) (configwire.ConfigObservationV2, error)
 
-func (f observerFunc) ObserveTypedContext(ctx context.Context, cursor string, wait int64) (configwire.ConfigObservationV2, error) {
+func (f observerFunc) ObserveTypedKeysContext(ctx context.Context, _ []string, cursor string, wait int64) (configwire.ConfigObservationV2, error) {
 	return f(ctx, cursor, wait)
 }
 
@@ -266,15 +290,14 @@ func (f observerFunc) ObserveTypedContext(ctx context.Context, cursor string, wa
 // owner's machine the log said the watch resumed half a minute after each
 // refusal while the key stayed refused, and the refusal read as transient.
 func TestContextWatchRefusalStandsThroughUnchanged(t *testing.T) {
-	savedPause, savedWait := contextWatchPause, contextWatchWait
-	t.Cleanup(func() { contextWatchPause, contextWatchWait = savedPause, savedWait })
+	savedPause := contextWatchPause
+	t.Cleanup(func() { contextWatchPause = savedPause })
 	contextWatchPause = func(context.Context, time.Duration) bool { return true }
-	contextWatchWait = time.Second
 	refused := configwire.ReadResult{Outcome: configwire.ReadOutcomeRead, Entries: []configwire.Entry{},
 		Refused: []configwire.KeyRefusal{{Key: modelContextKey, Reason: configwire.KeyRefusalReasonNotGranted}}}
 	granted := contextRead(map[string]string{"qwen3.6-35b-a3b": "131072"})
 	run := func(answers ...configwire.ConfigObservationV2) []string {
-		observer := &slowObserver{stop: make(chan struct{}), answers: answers}
+		observer := &slowObserver{stop: make(chan struct{}), answers: answers, drained: make(chan struct{}, 1)}
 		config := serveObserver(t, observer)
 		ctx, cancel := context.WithCancel(context.Background())
 		var mu sync.Mutex
@@ -285,18 +308,13 @@ func TestContextWatchRefusalStandsThroughUnchanged(t *testing.T) {
 			watchModelContext(ctx, config, func(string) {},
 				func(err error) { mu.Lock(); logged = append(logged, err.Error()); mu.Unlock() })
 		}()
-		deadline := time.Now().Add(20 * time.Second)
-		for {
-			observer.mu.Lock()
-			left := len(observer.answers)
-			observer.mu.Unlock()
-			if left == 0 || time.Now().After(deadline) {
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
+		// The watch logs what an answer means before it asks again, so the
+		// Observe after the last scripted answer marks that it acted on it.
+		select {
+		case <-observer.drained:
+		case <-time.After(time.Until(waitEnd(t))):
+			t.Error("the watch did not act on every scripted answer")
 		}
-		// The last scripted answer has been taken; let the watch act on it.
-		time.Sleep(300 * time.Millisecond)
 		cancel()
 		close(observer.stop)
 		<-done

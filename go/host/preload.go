@@ -24,7 +24,7 @@ import (
 // them, so that request begins where they end. llama-server reuses its KV
 // cache only for an identical token prefix, and a hybrid or sliding-window
 // model resumes only from a context checkpoint at or before the first
-// differing token (b10825 tools/server/server-context.cpp:3283-3369).
+// differing token (b10825 llama.cpp/tools/server/server-context.cpp:3283-3369).
 //
 // The engine itself renders and tokenizes the prefix: /apply-template runs
 // the same oaicompat_chat_params_parse as /v1/chat/completions
@@ -216,7 +216,12 @@ func warmTokens(ctx context.Context, client *http.Client, base string, prefix *c
 //
 // post is asked just before the evaluation is posted; when it answers false,
 // nothing is posted and warmPrefix returns errNotPosted.
-func warmPrefix(ctx context.Context, client *http.Client, base string, prefix *chatPrefix, post func() bool) (int, error) {
+//
+// With kept set, the prefix lives in the persisted prompt cache: the
+// evaluation targets the slot the first conversation takes, restores the
+// prefix's envelope there when one exists, and otherwise evaluates and
+// seals it.
+func warmPrefix(ctx context.Context, client *http.Client, base string, prefix *chatPrefix, post func() bool, kept *keptPrefix) (int, error) {
 	tokens, err := warmTokens(ctx, client, base, prefix)
 	if err != nil {
 		return 0, err
@@ -224,17 +229,38 @@ func warmPrefix(ctx context.Context, client *http.Client, base string, prefix *c
 	if len(tokens) < minWarmTokens {
 		return 0, errNothingToWarm
 	}
-	request, err := json.Marshal(map[string]any{"prompt": tokens, "n_predict": 1, "cache_prompt": true, "stream": false})
+	body := map[string]any{"prompt": tokens, "n_predict": 1, "cache_prompt": true, "stream": false}
+	if kept != nil {
+		body["id_slot"] = keptPrefixSlot
+	}
+	request, err := json.Marshal(body)
 	if err != nil {
 		return 0, err
 	}
 	if !post() {
 		return 0, errNotPosted
 	}
+	if kept != nil && kept.restore(ctx, tokens) {
+		return len(tokens), nil
+	}
 	if err := postEngine(ctx, client, base+completionPath, request, nil); err != nil {
 		return 0, err
 	}
+	if kept != nil {
+		kept.save(ctx, tokens)
+	}
 	return len(tokens), nil
+}
+
+// keptPrefixSlot is the slot a fresh engine's first conversation takes
+// (cacheSlots.reserve picks the lowest empty slot).
+const keptPrefixSlot = 0
+
+// keptPrefix restores and seals one preload's prefix in the persisted
+// prompt cache.
+type keptPrefix struct {
+	restore func(context.Context, []int64) bool
+	save    func(context.Context, []int64)
 }
 
 // warmRequest marks the context of the warm's own engine requests, which
@@ -360,7 +386,7 @@ func (w *warmer) engineChanged(host string) {
 // (MODELHOST-W2). The check and the warm's start are one step under the
 // warmer's lock. It returns the preload@1 outcome, its reason and the tokens
 // evaluated. exited ends the warm with the engine.
-func (w *warmer) evaluate(ctx context.Context, host, base string, client *http.Client, exited <-chan struct{}, body []byte) (wire.PreloadOutcome, string, int64) {
+func (w *warmer) evaluate(ctx context.Context, host, base string, client *http.Client, exited <-chan struct{}, body []byte, kept *keptPrefix) (wire.PreloadOutcome, string, int64) {
 	fields, messages, ok := readChatBody(body)
 	if !ok {
 		return wire.PreloadOutcomeInvalid, "messages", 0
@@ -404,7 +430,7 @@ func (w *warmer) evaluate(ctx context.Context, host, base string, client *http.C
 		case <-warmCtx.Done():
 		}
 	}()
-	warmed, err := warmPrefix(warmCtx, client, base, prefix, post)
+	warmed, err := warmPrefix(warmCtx, client, base, prefix, post, kept)
 	// The warm's last engine request has returned: a request waiting for it
 	// goes now, whatever the warm still has to decide (MODELHOST-W3).
 	close(run.done)
@@ -470,5 +496,5 @@ func (h *Host) EvaluatePrefix(ctx context.Context, server *router.Host, model st
 	if p == nil {
 		return wire.PreloadOutcomeUnavailable, "engine:stopped", 0
 	}
-	return h.warm.evaluate(ctx, parsed.Host, server.Base, h.warmClient, p.exited, body)
+	return h.warm.evaluate(ctx, parsed.Host, server.Base, h.warmClient, p.exited, body, h.keptPrefix(ctx, server.Base, p))
 }

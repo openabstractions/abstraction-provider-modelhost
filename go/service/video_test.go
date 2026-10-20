@@ -73,7 +73,7 @@ func stagedVideoEngineFor(t *testing.T, set host.VideoModelSet) host.VideoEngine
 	if runtime.GOOS == "windows" {
 		program += ".exe"
 	}
-	if out, err := exec.Command("go", "build", "-o", program, "../host/testdata/fakesdserver").CombinedOutput(); err != nil {
+	if out, err := exec.Command("go", "build", "-buildvcs=false", "-o", program, "../host/testdata/fakesdserver").CombinedOutput(); err != nil {
 		t.Fatalf("build fakesdserver: %v\n%s", err, out)
 	}
 	raw, err := os.ReadFile(program)
@@ -112,7 +112,18 @@ func stagedVideoEngineFor(t *testing.T, set host.VideoModelSet) host.VideoEngine
 	}
 	return host.VideoEngine{Program: program, Pin: pin, Record: host.VideoEngineRecord(state, pin), Set: set,
 		Places: places, ModelRecord: host.VideoModelRecord(state, set), Files: files,
-		Ready: 30 * time.Second, Log: filepath.Join(state, "sd-server.log")}
+		Ready: time.Until(testWaitEnd(t))}
+}
+
+// testWaitEnd is when a wait on the engine gives up. Host load sets how long
+// a stand-in engine takes to start; the wait ends a twentieth before the
+// test's own deadline, so the failure still names what it waited on.
+func testWaitEnd(t *testing.T) time.Time {
+	t.Helper()
+	if end, ok := t.Deadline(); ok {
+		return time.Now().Add(time.Until(end) * 19 / 20)
+	}
+	return time.Now().Add(10 * time.Minute) // go test -timeout=0
 }
 
 // The provider endpoint serves video@1 and its content store to the
@@ -146,7 +157,7 @@ func TestVideoOnTheProviderEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	endpoint := endpointFor(t)
-	served, err := Listen(endpoint, provider, programs...)
+	served, err := listenAt(t, endpoint, provider, programs...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +184,7 @@ func TestVideoOnTheProviderEndpoint(t *testing.T) {
 	if err != nil || admission.Outcome != wire.StartOutcomeAccepted {
 		t.Fatalf("start %+v %v", admission, err)
 	}
-	deadline := time.Now().Add(60 * time.Second)
+	deadline := testWaitEnd(t)
 	var observed wire.VideoObservation
 	for {
 		observed, err = client.Observe(admission.Operation)

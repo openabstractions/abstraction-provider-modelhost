@@ -10,25 +10,34 @@ import (
 
 func TestLoadProgressKeepsGenuineColdLoadAlive(t *testing.T) {
 	requireEnginePeer(t)
-	// The stand-in emits four phases a second apart. Keep a full second
-	// of margin for Windows startup and polling while the total load still
-	// exceeds the stall budget.
-	const stallBudget = 2 * time.Second
-	for _, phases := range []bool{true, false} {
-		t.Run(map[bool]string{true: "genuine_phases", false: "health_heartbeat_only"}[phases], func(t *testing.T) {
+	// Both stand-ins load for longer than their stall budget. The genuine
+	// one prints its first phase as it starts and the next three a quarter
+	// of the load apart, so each phase lands well inside the budget even
+	// when a loaded machine starts the stand-in seconds late. The heartbeat
+	// one never advances and loads far past its budget.
+	for _, c := range []struct {
+		name   string
+		budget time.Duration
+		load   string
+		phases bool
+	}{
+		{"genuine_phases", 8 * time.Second, "10s", true},
+		{"health_heartbeat_only", 2 * time.Second, "60s", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
 			h := composed(t, newFakeLeases(), func(o *Options) {
 				o.Wait = 50 * time.Millisecond
-				o.Engine.Ready = stallBudget
-				o.Engine.fixture = []string{"--fake-load", "4s"}
-				if phases {
+				o.Engine.Ready = c.budget
+				o.Engine.fixture = []string{"--fake-load", c.load}
+				if c.phases {
 					o.Engine.fixture = append(o.Engine.fixture, "--fake-load-phases")
 				}
 			})
 			_, err := h.Ensure(context.Background(), "tiny:1b")
-			if phases && err != nil {
+			if c.phases && err != nil {
 				t.Fatal(err)
 			}
-			if !phases && (err == nil || !strings.Contains(err.Error(), "engine readiness stalled for "+stallBudget.String())) {
+			if !c.phases && (err == nil || !strings.Contains(err.Error(), "engine readiness stalled for "+c.budget.String())) {
 				t.Fatalf("unchanged loading health should hit the stall budget: %v", err)
 			}
 		})
@@ -142,7 +151,7 @@ func TestLoadProgressReadDoesNotWaitForLogOutput(t *testing.T) {
 		if got != 3 {
 			t.Fatal(got)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(time.Until(testWaitEnd(t))):
 		t.Fatal("log output blocked the readiness progress read")
 	}
 }
@@ -205,7 +214,7 @@ func TestLoadProgressPublisherDoesNotWaitForSubscriber(t *testing.T) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(time.Second):
+	case <-time.After(time.Until(testWaitEnd(t))):
 		t.Fatal("publisher waited for callback")
 	}
 }

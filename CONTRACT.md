@@ -33,20 +33,15 @@ pinned builds. `modelhostd engine install --bundle` stages llama.cpp from
 OA's reduced bundle, which the Windows package carries with the app-local
 Visual C++ runtime the build needs; `modelhostd engine install --kind
 sdcpp --archive` stages stable-diffusion.cpp from the archive the person
-downloads. The OA PyTorch engine, which the model host carried
-until 2026-10-02, is its own provider, `abstraction-provider-pytorch`
-(VISION 2026-10-02, "OA may supply an engine process"); its rules moved there
-as PYTORCH-T1..T11, and `modelhostd` refuses its options with that
-provider's name. The model host wraps engines the machine has.
+downloads. The OA PyTorch engine is its own provider,
+`abstraction-provider-pytorch` (VISION 2026-10-02, "OA may supply an engine
+process"), and `modelhostd` refuses its options with that provider's name. The model host wraps engines the machine has.
 
 ## Reading this page
 
 The conventions every OA contract carries are stated once in [CONVENTIONS.md](https://github.com/openabstractions/abstractions/blob/main/idl/CONVENTIONS.md); a rule here that applies one cites its `CONV-` id.
 
-The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD",
-"SHOULD NOT", "RECOMMENDED", "NOT RECOMMENDED", "MAY", and "OPTIONAL" in this
-document are to be interpreted as described in BCP 14 [RFC2119] [RFC8174]
-when, and only when, they appear in all capitals, as shown here.
+Key words follow idl/CONVENTIONS.md.
 
 The rule ids below, such as `MODELHOST-L1`, are what tests and refusals
 cite. A retired id is never reused; [HISTORY.md](HISTORY.md) keeps it with
@@ -85,7 +80,20 @@ INF-MS1..INF-MS5): a `file`, `region` or DEFLATE `compressed` binding fills a
 read-only section proved against the object's digest, described by a
 `memory` binding, and lent to an engine through supervision's handle list.
 No `llama-server` release this provider pins reads a model from an inherited
-handle, so it declares `file` only and no load fills a section. An
+handle, so it declares `file` only and no load fills a section. A section's
+memory binding reports whether every span was hashed (`Proven`) beside its
+chunk digests. The engine reads the plain file by path even where OA's model
+store holds a package of it (`--model-store`, by default the runtime's
+`models/` folder; provider kit INF-MP17), and the store's catalogue
+records each file the engines read as read by path, so its plain file
+stays and no package of it is built (INF-MP16). The records are made
+before any launch: `models install --kind sdcpp` records each video set
+file it proved under its pin, and the host, when it is made, records each
+allowlisted model's file, its vision projector and each placed video file
+by file identity (`ReadsByPathAt`): an entry one of whose plain files is
+that file. Each load records again: a model with an explicit
+`Model.Content` pin under its pin once its launch proved the file, and an
+unpinned model and a projector by identity. An
 object the source refuses as a PyTorch pickle, which OA never loads, is
 `unavailable` with reason `object:pickle:<store>/<id>`, refused before any
 lease as well (modelbridge CONTRACT.md MODELBRIDGE-L20).
@@ -119,12 +127,20 @@ provider pins (VISION 2026-10-01). On Windows x64 the pin is b10825 Vulkan:
 the publisher archive's size and SHA-256, the reduced bundle's size and
 SHA-256, and the size and SHA-256 of each of the 27 files the engine folder
 holds: 24 from the publisher archive and 3 of the Microsoft Visual C++
-runtime the publisher's build links to, deployed app-locally
-(`go/host/pin.go`). Before every
+runtime the publisher's build links to, deployed app-locally. The pin is
+the Windows x64 build of the `llama.cpp-vulkan` engine package's manifest
+(`go/host/packages/llama.cpp-vulkan/oa-engine.json`, provider kit KIT-PK2).
+The package binds `http-path` with kit `llamacpp` and its reason. The
+provider admits `http-path` only with kit `llamacpp` and a build whose
+`review` is set. Every service its endpoint describes states the binding and
+reason of the package each kind launches on this machine, as
+`engine.<id>.binding` and `engine.<id>.binding_reason` (architect ruling
+2026-11-28 B and its amendment, C). Before every
 start the provider proves the folder against the pin with the inference
 provider kit (inference CONTRACT.md INF-F1..INF-F4) and holds its files
-until the engine's exit is confirmed. This layer ships no llama.cpp build,
-downloads none and looks for none. No engine configured, a relative path, a path that
+until the engine's exit is confirmed. The provider itself ships no llama.cpp
+build, downloads none and looks for none. OA's installer ships the pinned
+reduced bundle, which `modelhostd engine install --bundle` stages. No engine configured, a relative path, a path that
 names no file, a program other than the pinned one, a folder that differs
 from the pin in any file, and a platform with no pinned release are all
 `unavailable` with reason `engine:none`, before any lease is asked for
@@ -133,7 +149,12 @@ provider cannot open or read, such as one a scanner holds, is `unavailable`
 with reason `engine:unreadable` and the system error, also before any
 lease; it passes once the file is free (inference CONTRACT.md INF-F1). `modelhostd engine install
 --bundle` stages the pinned files from the reduced bundle after checking its
-size and SHA-256, and restages a folder staged from an earlier pin. A pin
+size and SHA-256, and restages a folder staged from an earlier pin. Each
+release stages in its own `engines\llama.cpp-<release>` folder. A serve
+declared on an earlier release's folder beside it, as an upgrade leaves the
+hosted models until the Presenter declares them again, launches the
+installed pin's folder and stages it from the bundle when absent; the
+earlier folder stays untouched and unused. A pin
 that carries runtime files stages from the reduced bundle alone:
 `--archive` refuses in one sentence naming the missing runtime and the
 bundle to give instead.
@@ -230,7 +251,7 @@ exists, admits only this account and SYSTEM on Windows and mode 0700
 elsewhere, and holds a `held` file the provider keeps locked while the
 directory is in use. It MUST pass `--host <launch directory>/e.sock`
 itself and no `--port`; llama-server b10825 serves AF_UNIX when `--host`
-ends in `.sock` (`tools/server/server-http.cpp:438-444`), Windows
+ends in `.sock` (`llama.cpp/tools/server/server-http.cpp:438-444`), Windows
 included. A root whose socket path cannot fit 107 bytes of printable ASCII
 is refused when the provider starts. Every engine request, the readiness
 checks included, MUST go over that socket through a client that binds the
@@ -242,7 +263,36 @@ A server that fails the check receives no byte; at readiness the load is
 refused with reason `engine:peer`. A readiness whose every connect for 3
 seconds failed with an error a starting engine never gives is refused
 with reason `engine:unreachable`, naming the system error (inference
-INF-EL2, provider kit KIT-P5); the video kind's probe keeps the same rule. Once the engine reports ready, and
+INF-EL2, provider kit KIT-P5); the video kind's probe keeps the same rule.
+`modelhostd serve` runs each chat launch where the kernel denies it the
+network (provider kit KIT-P7): on Windows in an AppContainer with no
+network capability. Each launch set, the engine release and the model and
+projector files the engine reads by path, by name and file identity, has its
+own sandbox in `<state>\engine-sandbox`, made at the set's first launch:
+read on those files and read, write and delete on the engine's temporary
+folder. A model the engine borrows arrives by handle and is granted nothing.
+A caller names an allowlisted model, never a path. The engine folder's
+read-only ACL lets every AppContainer read and run it (INF-F3); a folder
+installed before that entry is installed again at the launch. The launch
+directory also admits the launch's container (identity ID-D1
+`MakeAdmitting`) and is the contained engine's temporary folder, so no
+folder is written by two launches. The chat engine's GPU path was verified inside its
+container on the owner's machine (`TestLiveContainedChatRunsOnTheGPU`,
+2026-11-26: Vulkan, every layer offloaded). A launch the sandbox cannot hold
+runs without the deny and records the reason (`engine network` record,
+`Owned.Sampled`): a model or projector on a drive or share without access
+lists, or in a file this account cannot give an entry; such a placement
+runs as every chat engine ran before the deny. A replaced or deleted model
+file leaves its old set's profile and manifest, which removal reports and
+keeps (KIT-S4); the entry it left on a renamed file names a profile that
+no longer exists; the publisher's sd-server serves loopback TCP, and an
+oa-ipc package has no sandbox until its engine stage verifies its GPU path
+inside one; both are sampled with that reason. OA's sd-server runs in its
+launch set's AppContainer with read on the set's files (MODELHOST-V1).
+The uninstaller's `service remove-sandboxes` removes every engine sandbox.
+For a denied engine the provider reads the socket owner tables once at
+readiness as a diagnostic, and a socket found refuses it. For any other
+engine, once it reports ready, and
 again every 30 seconds while it runs, the provider MUST confirm through
 the socket owner tables that the engine's contained tree owns no TCP
 socket in any state, outbound connections included, and no bound UDP
@@ -266,7 +316,8 @@ releases its scarce-resource lease; a stale socket is not evidence of a live
 GPU user. When it starts, the provider
 removes the launch directories under the root that no provider holds and
 whose socket no longer answers a dial; a second provider sharing the root
-keeps a directory whose engine is still starting. The video kind's
+keeps a directory whose engine is still starting. OA's `sd-server` serves
+its inherited endpoint and keeps the socket rule above. The publisher's
 `sd-server` serves TCP only and keeps INF-EL2's loopback rule through the
 same check (MODELHOST-V5): readiness, job submission, polling and
 cancellation all go through the engine's own client, which binds each
@@ -352,16 +403,18 @@ file cache, with parallel reads, in the order the engine loads them: for
 It reads nothing when the files together exceed half of the physical memory
 the system reports available, or when that amount is unknown. Warming stops
 when the engine exits. A read error ends it early. It never fails or delays
-a launch, and the engine log gets one `phase=warm` line with the bytes read
-and the time taken, or the reason nothing was read. Warming touches the
+a launch, and the provider writes one `model warm` record with the bytes
+read and the time taken, or the reason nothing was read. Warming touches the
 held files read-only and changes no byte the proof covers.
 
 **[MODELHOST-L11] The provider re-checks its model files monthly and names
-a failing file plainly.** Every 10 minutes, while no model loads, no video
-engine runs and the session has had no input for 10 minutes, the provider
-re-hashes the files of each record (each engine tree's, the video set's and
-each pinned chat model's) last fully hashed more than 30 days ago
-(INF-F2, INF-F7). It stops
+a failing file plainly.** When a record (each engine tree's, the video
+set's and each pinned chat model's) was last fully hashed more than 30 days
+ago, and while no model loads, no video engine runs and the session has had
+no input for 10 minutes, the provider re-hashes its files (INF-F2, INF-F7).
+It sleeps until the earliest record falls due, so no clock wakes it between
+re-hashes; a due record waits only until the session could have had no
+input for 10 minutes. It stops
 as soon as any of those conditions ends and never holds the proof's lock
 while it reads. A file whose bytes no longer match writes one line, and its
 next load is refused. A proof that fails because another program holds a
@@ -386,13 +439,39 @@ endpoint's chat@3 description MUST state each allowlisted chat model's
 capabilities (router `CapabilityFacts`) from cached reads that never wait on
 a file: text input and output; image input with a projector, and audio
 input when that projector's header states `clip.has_audio_encoder`; tools
-when the GGUF chat template formats tools; and, for a template with a
+when the GGUF chat template formats tools, with `tools_required` and
+`tools_parallel` the same and `tools_strict` false; and, for a template with a
 thinking section whose family profile has reasoning budgets, the llama.cpp
 reasoning control and the `llama.cpp/enable_thinking` and
-`llama.cpp/reasoning_budget` extensions. A fact the files do not state is
-omitted. The endpoint's content store takes the chat input images the
+`llama.cpp/reasoning_budget` extensions. Every chat model states the
+sampling extensions `sampling/top_p`, `sampling/seed`,
+`sampling/frequency_penalty` and `sampling/presence_penalty`, which
+llama-server takes. A fact the files do not state is omitted. The endpoint's content store takes the chat input images the
 runtime stages before relaying a chat@3 turn, and the inference provider
 resolves the request's image digests from it.
+llama-server b10825 forces a tool call for `tool_choice` `"required"` and
+reads a named choice, an object, as `auto`. The engine client MUST send a
+named choice to the engine as `"required"` over the named tool alone. The
+engine never reads a tool's `strict`, and a template it parses without a
+call marker gets no argument grammar under `auto`.
+
+**[MODELHOST-L13] An engine OA builds borrows its model.** With
+`serve --residency NAME`, the provider borrows each launch's model from
+model residency on that endpoint (storage loan@1, STO-N3) when the engine
+pin is OA's build (`EnginePin.Loans`, adopters/llamacpp), the model has a
+storage manifest id and it has no projector. It trusts the endpoint only
+when its server is `residencyd` beside this program, run by this account. It
+accepts `mapping` parts, encodes the lent `Loan` into a new pipe and starts
+the engine with `--model oa-loan:<N>`, `N` the pipe's read end, passing that
+read end, each lent part and the lease end through supervision's handle
+list (FAC-P1); the model's content evidence is not placed for the launch.
+It closes its own copies once the engine has started, or when the launch
+fails, so the engine's release or exit ends the loan (KIT-MB4). A refused or
+failed borrow writes one record and launches the engine on the model file
+(fail open: the loan carries no authority). The engine's command line,
+environment and handle table then name no model file
+(`TestLiveLoanChat`, `TestALoanBecomesTheEnginesOaLoanArgument`,
+`TestALaunchBorrowsOnlyForAnEngineThatTakesLoans`).
 
 ## What it serves as video
 
@@ -408,7 +487,16 @@ INF-SD4..INF-SD8); the rules below say how this provider applies it.
 `--video-engine` names the `sd-server.exe` of stable-diffusion.cpp
 master-843-462d675, Windows x64 Vulkan: the publisher archive
 `sd-master-462d675-bin-win-vulkan-x64.zip` by size and SHA-256 and its 21
-files by size and SHA-256 (`go/host/videopin.go`).
+files by size and SHA-256, the Windows x64 build of the
+`stable-diffusion.cpp-vulkan` engine package's manifest
+(`go/host/packages/stable-diffusion.cpp-vulkan/oa-engine.json`, provider kit
+KIT-PK2). OA's build of the same commit, the
+`stable-diffusion.cpp-oa-vulkan` package (adopters/sdcpp, binding
+`http-inherited`), installs from its archive with the same command into its
+own folder and record; while that folder proves against its pin, every
+launch runs it on an inherited endpoint (KIT-PK4) in its launch set's
+AppContainer, and otherwise the publisher's build runs on loopback with its
+recorded reason (ENGINE-E7, point D).
 `modelhostd engine install --kind sdcpp` stages exactly those files from
 the archive (inference CONTRACT.md INF-F6). Before every start the provider
 proves the folder against the pin and holds its files until the engine's
@@ -475,13 +563,15 @@ allowlist (INF-SD5). Its device is chosen with `--backend`.
 
 **[MODELHOST-V5] The engine runs while video work does.** The first video
 loads the engine under a lease of the model set's total size, taken as in
-MODELHOST-H1..H4; one provider owns one `sd-server`. Each launch takes a
-free loopback port. The engine is ready when `GET /sdcpp/v1/capabilities`
+MODELHOST-H1..H4; one provider owns one `sd-server`. A launch of OA's build
+takes a fresh launch directory and its inherited endpoint; a launch of the
+publisher's takes a free loopback port. The engine is ready when `GET /sdcpp/v1/capabilities`
 answers 200 with `vid_gen` in `supported_modes` within the load budget
 (`--video-ready`, default 15 minutes, a cold read of the model set), and
 the provider then runs
-the loopback check of MODELHOST-L7; an engine that fails it is stopped, its
-lease released, and the video fails with reason
+MODELHOST-L7's check: the socket rule for OA's build, the loopback rule for
+the publisher's. An engine that fails it is stopped, its lease released, and
+the video fails with reason `engine:network-socket` or
 `engine:listener-not-loopback`. The engine stays while video work is queued
 or running and stops the declared idle time (`--idle`, default 5 minutes)
 after the last video. A yield request for its lease is refused while video
@@ -541,8 +631,8 @@ carries the reason of MODELHOST-H2 or V1..V5, or `engine:unavailable`. No
 reason carries engine text. `Cancel` of a queued operation removes it; of a
 running one it uses the engine's cancel route while the engine holds the
 job queued, and otherwise stops the engine's process tree, which the next
-video starts again. The engine's output is kept in
-`<state>/logs/sd-server.log`, at most 8 MiB with one earlier file, and is
+video starts again. Each line of the engine's output is a record of the
+provider, the line under `output.private` (provider kit KIT-P2), and is
 never forwarded to a caller; the provider reads only the step counts of
 its progress bar from it (MODELHOST-V10). `--video-memory-limit` sets the
 engine job's per-process memory limit: by default 40 GiB on Windows, the
@@ -589,11 +679,15 @@ plus the profile's cache forecast. A checkpoint's forecast is the profile's
 fixed size plus its bytes per token of the slot's context, and the profile's
 per-slot byte cap lowers the checkpoint count to fit at that context.
 Its smaller launches (the planned context with the profile's smaller RAM
-cache, then in fewer slots, then each smaller size in one slot) are offered
+cache, then in fewer slots down to one) are offered
 to the holder largest first, and the largest
 the resource service grants without asking anybody starts; with none
 granted, the smallest is acquired asking holders to yield (resource
-RES-L9). The plan's capacity is the one the resource table reports for the
+RES-L9). The context per conversation is the model's trained context or
+the person's chosen size, and memory never lowers it (architect ruling BB
+of 2026-12-03): a load that does not fit is refused with the next smaller
+size the person may choose named in the refusal. The plan's capacity is
+the one the resource table reports for the
 declared resource; the model host computes no memory figure of its own.
 Reported model load bytes remain the source's file size. The runtime
 asks the planned leases to yield on this provider's behalf during that
@@ -636,12 +730,13 @@ clears this cache. Load start, readiness and failure records use
 `abstraction-logging`, carrying family, duration and outcome word. Arguments,
 raw paths and engine error text stay out of these structured records.
 
-Chat engine stdout and stderr are retained in provider state under
-`logs/llama-<model hash>.log`, bounded by the provider kit's 8 MiB writer
-with one earlier file. Each launch records its effective arguments, pinned
-release and preparation duration; readiness records its duration and outcome.
-These local logs may contain engine input and MUST NOT be forwarded to a
-caller. The per-launch API key is excluded.
+Each line of chat engine stdout and stderr is a record of the provider, the
+line under `output.private` (provider kit KIT-P2). Each launch writes an
+`engine launch` record with its pinned release, its preparation duration and
+its effective arguments under `args.private`; readiness writes an `engine
+readiness` record with its duration and outcome. Engine lines may contain
+engine input and MUST NOT be forwarded to a caller. The per-launch API key is
+excluded.
 
 **[MODELHOST-H4] The lease is renewed while loaded.** The service MUST
 renew the lease while the model stays loaded, and a lease the book no
@@ -734,7 +829,31 @@ directory (b10825 review condition 2 still refuses a person-supplied
 preload has run there since the engine started, and the one preload in
 flight.
 
-Amendment, 2026-11-04 (owner direction 2026-11-03, "make these features great"; `.forks/evidence/review-arch-1101/VERDICTS.md`, "Chat cache design", Layer 3): the model host keeps one bounded cache of its own, the persisted prompt cache. The provider sets `--slot-save-path` itself to an OA-owned private directory under the account's cache root; a person-supplied `--slot-save-path` stays refused. Entries are keyed by (account, app, chat binding), sealed in AEAD envelopes bound to the model digest, engine build and cache-relevant launch facts, marked no-backup, LRU-bounded within the model host's declared limit, and removed by the person's Clear and by app uninstall. A preload's prefix is still the caller's and is never learned from chat requests.
+The model host keeps one bounded cache of its own, the persisted prompt
+cache, when it has a key wrapper (`--key-wrap`, credentials CRED-W1). The
+provider sets `--slot-save-path` itself to a folder inside the launch's own
+private folder, where plaintext slot files live only between a save and its
+seal or an unseal and its restore; a person-supplied `--slot-save-path`
+stays refused. Envelopes live in the account's private, no-backup
+`OpenAbstractions/prompt-cache` folder. Each is sealed with a fresh
+AES-256-GCM data key that wrap@1 wraps, and binds the model digest, engine
+build, KV cache types and draft context, the app's cache partition and
+either the chat binding or the prefix's token digest. The store stays under
+its bound, least recently used first, and Clear removes an app's envelopes
+or all of them. A launch with a draft context keeps the cache only when its
+package's `slot_state` is `target+draft`.
+
+- Before an engine stops, each resident conversation whose request allowed
+  retention is saved and sealed under its chat binding.
+- Before a conversation's request takes a slot that does not hold it, that
+  conversation's envelope, when one exists, is restored into the slot.
+- A preload restores its prefix's envelope into slot 0, the slot a fresh
+  engine's first conversation takes, or evaluates the prefix there and seals
+  it under the preload caller's partition.
+
+A restore whose header, wrapped key or any frame does not match is a miss,
+and the envelope is removed. A preload's prefix is still the caller's and
+is never learned from chat requests.
 
 **[MODELHOST-W2] The engine evaluates the prefix the chat route renders,
 as speculative work.** A preload holds the lowest standing, the
@@ -844,9 +963,8 @@ process records exactly one exit. The record carries the run time, the
 job's peak process and job memory, the per-process memory limit and
 whether that limit refused an allocation, with its evidence (abstraction-
 facade CONTRACT.md FAC-P2). A crash, a signal, a refused allocation, an
-unknown exit or a nonzero code is a warning; a stop or a clean exit is information. Where the
-provider writes the engine's log (sd-server's),
-the same line, prefixed `modelhost:`, follows the engine's last output. The
+unknown exit or a nonzero code is a warning; a stop or a clean exit is information. The
+exit record follows the engine's last output record. The
 child keeps the error mode it inherits from `modelhostd`, so Windows Error
 Reporting records no crash of an engine and no dialog can hold one; this
 record and the engine's own crash trace are the evidence.
@@ -858,6 +976,63 @@ reserves its file size for admission and is not a process memory quota
 (resource RES-L1). The process supervisor records a configured limit and
 its hits under MODELHOST-E1. The 48 GiB cap used for the owner's Qwen3.6
 live measurement is a test choice, not a default for other machines.
+
+## Engine packages on OA IPC
+
+**[MODELHOST-P1] An oa-ipc package is installed before it is served.**
+`modelhostd serve-package --package DIR` reads the package's
+`oa-engine.json` (provider kit KIT-PK1) and refuses a binding other than
+`oa-ipc`, a `kit`, a platform without a build, a required part, and an
+argument placeholder other than `{endpoint}` and an absent optional
+`{part:<role>}`. It copies this platform's build into its state folder,
+proves each file against its pin and makes the folder read-only to the
+account (programfiles `Install`); every start proves and holds that tree
+again (INF-F1..F4). A package served by path runs only on the isolated
+runtime `openabstractions engine check` starts with `--engine-check`. Every
+other runtime refuses its declaration as `forbidden` with reason
+`engine-package:by-path`, and a declaration that reached its state another
+way reads `refused` with that reason, gets no rule and is never launched
+(architect ruling 48.4), until the kit box and the "Developer engines" switch
+land (46.4, 46.5). The runtime knows such a declaration by its first argument,
+`serve-package`. A declaration whose program lies in a folder holding an
+`oa-engine.json` is that package's declaration too, however it launches
+(architect ruling 48a.2). The runtime reads the program's folder and each
+parent up to the volume's root, on the path as written and as the file
+system resolves it, so a junction or symbolic link into a package folder is
+that package's. A program on a share, a mapped drive or a device path, as
+written or resolved, is never opened for this and counts as a package's, as
+does a folder this account may not read. When the program is a shared
+interpreter on identity's reviewed list, an absolute path among its
+arguments in a package folder makes the declaration the package's too; this
+part is best effort, since an interpreter can reach a program in ways no
+argument shows. Before stage E2 no package is admitted, and each such
+declaration is refused as above. Each launch reads the folders again: a
+program found in a package folder since reads `refused` for that launch, and
+launches again once it is out. A program in no package folder keeps the
+ordinary rules. Tests:
+`TestAProgramInAnEnginePackageFolderIsRefusedOnAPersonsRuntime`,
+`TestInEnginePackageReadsEachParentAndTheResolvedPath`,
+`TestALaunchReadsTheProgramsFoldersAgain` (serve).
+
+**[MODELHOST-P2] A call starts the engine on its inherited endpoint.** The
+provider serves the package's `serves` contracts on its endpoint for its
+designated runtimes (KIT-E1) and answers endpoint@1 `Describe` with each
+ready. A call to one of them loads the engine under a lease of the
+manifest's device, `memory` for `cpu`, `npu:0` for `npu` and `card:0`
+otherwise (resource RES-L9), through the resource kit's holder, which stops it on a yield or
+after `--idle`; the engine starts as KIT-PK4 gives, and the call travels to
+it as the same frame. A load that fails answers a Start with `unavailable`
+and the load's word.
+
+**[MODELHOST-P3] Speech audio is verified before it is kept.** The provider
+relays speech@1's audio pages as the engine sends them and keeps each
+operation's bytes in sequence. A completed end whose delivery names exactly
+those bytes (SHA-256, size, location `local`) commits them to the
+provider's content store, which serves them on content-reader@1, the read
+the runtime makes of a native speech delivery (inference INF-S7); any other
+completed end reads `unavailable` with reason `engine:delivery`. Held by:
+`go/service/ipcrelay_windows_test.go`
+(`TestModelhostRelaysAnOAIPCEnginePackage`).
 
 ## The rights
 
@@ -938,8 +1113,7 @@ None declared for this release.
 This provider schedules no compute: it takes bytes under a lease and gives
 them back, and it never kills, boosts or prioritises anything (RES-L5). It
 downloads no engine and no model. It bundles no llama.cpp,
-stable-diffusion.cpp or PyTorch build and carries no engine of its own; the
-OA PyTorch engine is the PyTorch provider's (VISION 2026-10-02). It writes
+stable-diffusion.cpp or PyTorch build and carries no engine of its own. It writes
 into no other application's directory; that is `abstraction.storage/lend@1`,
 a different provider with a different promise. It links that provider's
 `bridge` package (`go/host/host.go`, `go/host/engine.go`) for the source

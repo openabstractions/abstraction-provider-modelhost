@@ -25,7 +25,7 @@ import (
 // Exercise the startup preparation with real pinned archive staging and tree
 // verification, without starting an engine or changing the user's cache.
 func TestServePreparationRestagesEarlier24FilePin(t *testing.T) {
-	for _, variant := range []string{"upgrade", "missing", "missing-unrecorded", "missing-bad-bundle", "missing-foreign-record", "missing-linked-declaration", "foreign", "unrecorded", "held", "unreadable", "bad-bundle"} {
+	for _, variant := range []string{"upgrade", "missing", "missing-parent", "missing-unrecorded", "missing-bad-bundle", "missing-foreign-record", "missing-linked-declaration", "foreign", "unrecorded", "held", "unreadable", "bad-bundle"} {
 		t.Run(variant, func(t *testing.T) {
 			if strings.HasPrefix(variant, "missing") && (runtime.GOOS != "windows" || runtime.GOARCH != "amd64") {
 				t.Skip("absent-only engine commit is supported on Windows amd64")
@@ -45,31 +45,33 @@ func TestServePreparationRestagesEarlier24FilePin(t *testing.T) {
 			}
 			pin.Files = fixtureEngineFiles(bodies)
 			oldBundle := fixtureEngineBundle(t, &pin, bodies, filepath.Join(t.TempDir(), "old.zip"))
-			files := programfiles.NewVerifier(programfiles.Options{})
-			record := host.EngineRecord(state, pin)
-			program, err := host.InstallBundledEngine(t.Context(), files, pin, oldBundle, dir, record)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = programfiles.Unlock(dir) })
-			var held *programfiles.Hold
-			if variant == "held" {
-				held, err = files.Launch(t.Context(), programfiles.Tree{Name: "llama.cpp " + pin.Release, Root: dir, Manifest: programfiles.Manifest{Files: pin.Files}, Record: record})
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer held.Release()
-			}
+			oldPin := pin
 			runtimeBodies := map[string]string{"msvcp140.dll": "inert msvcp", "vcruntime140.dll": "inert vcruntime", "vcruntime140_1.dll": "inert vcruntime1"}
 			pin.Runtime = host.EngineRuntime{Name: "VC runtime", Version: "test", Folder: "Microsoft.VC145.CRT", Files: fixtureEngineFiles(runtimeBodies)}
 			for name, body := range runtimeBodies {
 				bodies[name] = body
 			}
 			bundle := fixtureEngineBundle(t, &pin, bodies, filepath.Join(tools, "engines", "bundle.zip"))
+			initialPin, initialBundle := oldPin, oldBundle
 			if variant == "unreadable" {
-				if _, err := host.InstallBundledEngine(t.Context(), files, pin, bundle, dir, record); err != nil {
+				initialPin, initialBundle = pin, bundle
+			}
+			files := programfiles.NewVerifier(programfiles.Options{})
+			record := host.EngineRecord(state, pin)
+			program, err := host.InstallBundledEngine(t.Context(), files, initialPin, initialBundle, dir, record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = programfiles.Unlock(dir) })
+			var held *programfiles.Hold
+			if variant == "held" {
+				held, err = files.Launch(t.Context(), programfiles.Tree{Name: "llama.cpp " + oldPin.Release, Root: dir, Manifest: programfiles.Manifest{Files: oldPin.Files}, Record: record})
+				if err != nil {
 					t.Fatal(err)
 				}
+				defer held.Release()
+			}
+			if variant == "unreadable" {
 				files = programfiles.NewVerifier(programfiles.Options{ACL: unreadableEngineACL{}})
 			}
 			if variant == "unrecorded" || variant == "missing-unrecorded" {
@@ -105,12 +107,18 @@ func TestServePreparationRestagesEarlier24FilePin(t *testing.T) {
 				if err := os.RemoveAll(dir); err != nil {
 					t.Fatal(err)
 				}
+				if variant == "missing-parent" {
+					if err := os.Remove(filepath.Dir(dir)); err != nil {
+						t.Fatal(err)
+					}
+				}
 			}
 			managed := layout.EngineCacheDir(cache, "llama.cpp", pin.Release)
-			check, err := prepareServeEngineObserved(context.Background(), pin, program, state, filepath.Join(tools, "modelhostd.exe"), managed, files, io.Discard)
+			check, err := prepareServeEngineObserved(context.Background(), pin, program, state, filepath.Join(tools, "modelhostd.exe"), managed, files, io.Discard, programfiles.RefuseElevated)
 			wantState := service.EngineRefused
 			degraded := variant == "foreign" || variant == "missing-unrecorded" || variant == "missing-foreign-record"
-			if variant == "upgrade" || variant == "missing" {
+			repaired := variant == "missing" || variant == "missing-parent" || variant == "upgrade" && runtime.GOOS == "windows"
+			if repaired {
 				wantState = service.EngineRepaired
 			}
 			if degraded {
@@ -129,7 +137,7 @@ func TestServePreparationRestagesEarlier24FilePin(t *testing.T) {
 			if variant == "unreadable" {
 				wantFiles = 27
 			}
-			if variant == "upgrade" || variant == "missing" {
+			if repaired {
 				wantFiles = 27
 				if err != nil {
 					t.Fatal(err)
@@ -138,7 +146,7 @@ func TestServePreparationRestagesEarlier24FilePin(t *testing.T) {
 				if err := os.Remove(bundle); err != nil {
 					t.Fatal(err)
 				}
-				current, err := prepareServeEngineObserved(t.Context(), pin, program, state, filepath.Join(tools, "modelhostd.exe"), managed, programfiles.NewVerifier(programfiles.Options{}), io.Discard)
+				current, err := prepareServeEngineObserved(t.Context(), pin, program, state, filepath.Join(tools, "modelhostd.exe"), managed, programfiles.NewVerifier(programfiles.Options{}), io.Discard, programfiles.RefuseElevated)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -152,7 +160,7 @@ func TestServePreparationRestagesEarlier24FilePin(t *testing.T) {
 				t.Fatalf("degraded startup changed: %#v %v", check, err)
 			}
 			entries, err := os.ReadDir(dir)
-			if strings.HasPrefix(variant, "missing-") {
+			if strings.HasPrefix(variant, "missing-") && !repaired {
 				if !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("refused missing target changed: %v", err)
 				}
@@ -161,7 +169,7 @@ func TestServePreparationRestagesEarlier24FilePin(t *testing.T) {
 			if err != nil || len(entries) != wantFiles {
 				t.Fatalf("files %d, want %d: %v", len(entries), wantFiles, err)
 			}
-			if variant == "upgrade" || variant == "missing" {
+			if repaired {
 				manifest := fixtureEngineFiles(bodies)
 				if err := files.Check(t.Context(), programfiles.Tree{Name: "llama.cpp " + pin.Release, Root: dir, Manifest: programfiles.Manifest{Files: manifest}, Record: record}); err != nil {
 					t.Fatal(err)
@@ -173,10 +181,58 @@ func TestServePreparationRestagesEarlier24FilePin(t *testing.T) {
 
 func TestServePreparationCustomObservation(t *testing.T) {
 	for _, program := range []string{"", "custom", filepath.Join(t.TempDir(), "custom.exe")} {
-		check, err := prepareServeEngineObserved(t.Context(), host.EnginePin{Release: "release", Program: "llama-server.exe"}, program, "", "", "", nil, io.Discard)
+		check, err := prepareServeEngineObserved(t.Context(), host.EnginePin{Release: "release", Program: "llama-server.exe"}, program, "", "", "", nil, io.Discard, programfiles.RefuseElevated)
 		if err != nil || check.State != service.EngineUnverified || check.Reason != "engine:custom_path" {
 			t.Fatalf("%#v %v", check, err)
 		}
+	}
+}
+
+func TestServePreparationLeavesEarlierAttemptsForSetup(t *testing.T) {
+	for _, suffix := range []string{".kept-fixture", ".partial-fixture"} {
+		t.Run(suffix, func(t *testing.T) {
+			ctx := t.Context()
+			cache, state, tools := t.TempDir(), t.TempDir(), t.TempDir()
+			pin := host.EnginePin{Release: "b10825", Program: "llama-server.exe"}
+			dir := layout.EngineCacheDir(cache, "llama.cpp", pin.Release)
+			record := host.EngineRecord(state, pin)
+			bodies := map[string]string{pin.Program: "reviewed older fixture"}
+			pin.Files = fixtureEngineFiles(bodies)
+			old := fixtureEngineBundle(t, &pin, bodies, filepath.Join(t.TempDir(), "older.zip"))
+			files := programfiles.NewVerifier(programfiles.Options{})
+			program, err := host.InstallBundledEngine(ctx, files, pin, old, dir, record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = programfiles.Unlock(dir) })
+			attempt := dir + suffix
+			if err := os.Mkdir(attempt, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(attempt, "continuity.txt"), []byte("keep this"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			bodies[pin.Program] = "reviewed new fixture"
+			pin.Files = fixtureEngineFiles(bodies)
+			bundle := fixtureEngineBundle(t, &pin, bodies, filepath.Join(tools, "engines", "bundle.zip"))
+			check, err := prepareServeEngineObserved(ctx, pin, program, state, filepath.Join(tools, "modelhostd.exe"), dir, files, io.Discard, programfiles.RefuseElevated)
+			if !errors.Is(err, errManualEngineInstall) || check.State != service.EngineRefused {
+				t.Fatalf("the old attempt did not stop automatic repair: %+v, %v", check, err)
+			}
+			if data, err := os.ReadFile(program); err != nil || string(data) != "reviewed older fixture" {
+				t.Fatalf("automatic repair changed the live tree: %q, %v", data, err)
+			}
+			_, err = host.InstallBundledEngine(ctx, files, pin, bundle, dir, record)
+			if runtime.GOOS != "windows" && !errors.Is(err, programfiles.ErrArchive) {
+				t.Fatalf("the explicit install did not refuse replacing a Unix tree: %v", err)
+			}
+			if runtime.GOOS == "windows" && err != nil {
+				t.Fatalf("the earlier attempt blocked Setup's explicit install: %v", err)
+			}
+			if data, err := os.ReadFile(filepath.Join(attempt, "continuity.txt")); err != nil || string(data) != "keep this" {
+				t.Fatalf("the explicit install changed the earlier attempt: %q, %v", data, err)
+			}
+		})
 	}
 }
 

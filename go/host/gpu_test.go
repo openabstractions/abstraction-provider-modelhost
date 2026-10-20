@@ -2,7 +2,6 @@ package host
 
 import (
 	"context"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,19 +34,32 @@ type gpuRig struct {
 	faults  chan gpufault.Fault
 	mu      sync.Mutex
 	probeOK bool
+	refused int
 	woken   int
 	slept   int
 }
 
+// newGPURig is a rig whose fault window and grace last as long as the test
+// may wait: on a loaded machine a reset record, the engine's stop and the
+// request's classification can lie seconds apart. A test reads the fault's
+// record through nextFault, which closes the window.
 func newGPURig(t *testing.T) *gpuRig {
+	t.Helper()
+	return newGPURigWithin(t, time.Until(testWaitEnd(t)))
+}
+
+// newGPURigWithin is a rig with the given fault window, and a grace of at
+// most that window.
+func newGPURigWithin(t *testing.T, within time.Duration) *gpuRig {
 	t.Helper()
 	r := &gpuRig{source: gpuEvents{events: make(chan gpufault.Event)}, faults: make(chan gpufault.Fault, 4), probeOK: true}
 	guard, err := gpufault.New(gpufault.Options{
-		Records: r.source, Settle: 100 * time.Millisecond, Window: 2 * time.Second,
+		Records: r.source, Settle: 100 * time.Millisecond, Window: within, Grace: within,
 		Probe: func(context.Context) error {
 			r.mu.Lock()
 			defer r.mu.Unlock()
 			if !r.probeOK {
+				r.refused++
 				return gpufault.ErrNoAdapter
 			}
 			return nil
@@ -72,6 +84,7 @@ func newGPURig(t *testing.T) *gpuRig {
 
 func (r *gpuRig) setProbe(ok bool) { r.mu.Lock(); r.probeOK = ok; r.mu.Unlock() }
 func (r *gpuRig) wake() (int, int) { r.mu.Lock(); defer r.mu.Unlock(); return r.woken, r.slept }
+func (r *gpuRig) refusals() int    { r.mu.Lock(); defer r.mu.Unlock(); return r.refused }
 
 // MODELHOST-G1 with RES-G1..RES-G6: a driver reset during a video stops the
 // engine and releases its lease, the video fails gpu:reset, the identical
@@ -111,7 +124,7 @@ func TestVideoDriverResetStopsTheEngineAndQuarantinesTheRequest(t *testing.T) {
 	other := videoRequest("job-3")
 	other.DurationMs = 1000
 	next := startVideo(t, h, other)
-	time.Sleep(1500 * time.Millisecond)
+	waitUntil(t, func() bool { return r.refusals() > 0 })
 	if h.Loaded(testVideoModel) {
 		t.Fatal("the engine reloaded before the adapter was back")
 	}
@@ -124,7 +137,7 @@ func TestVideoDriverResetStopsTheEngineAndQuarantinesTheRequest(t *testing.T) {
 		t.Fatalf("leases %d after the reload", acquires)
 	}
 
-	fault := nextGPUFault(t, r.faults)
+	fault := r.nextFault(t)
 	if strings.Join(fault.Engines, ",") != testVideoModel || len(fault.Quarantined) != 1 ||
 		!strings.Contains(fault.Line, testVideoModel) || fault.Source != "WerKernel 1001 WATCHDOG" {
 		t.Fatalf("fault %+v", fault)
@@ -147,9 +160,9 @@ func TestVideoEngineDeviceLostLineIsAReset(t *testing.T) {
 			})
 			observed := awaitVideo(t, h, startVideo(t, h, videoRequest("job-1")), wire.VideoStateFailed, wire.VideoStateCompleted)
 			if observed.Status != wire.VideoStateFailed || observed.Reason != gpufault.WordReset {
-				t.Fatalf("observed %+v; log %q", observed, readFile(filepath.Dir(f.engine.Log), "sd-server.log"))
+				t.Fatalf("observed %+v", observed)
 			}
-			fault := nextGPUFault(t, r.faults)
+			fault := r.nextFault(t)
 			if fault.Source != "sd-server: ErrorDeviceLost" || len(fault.Quarantined) != 1 {
 				t.Fatalf("fault %+v", fault)
 			}
@@ -205,7 +218,8 @@ func TestEchoedMarkerWhileTheEngineAnswersIsNoReset(t *testing.T) {
 func TestVideoEngineCrashWithoutAResetStaysLost(t *testing.T) {
 	requireEnginePeer(t)
 	f := newVideoFixture(t, "--fake-generate=60s", "--fake-crash-generating=1")
-	r := newGPURig(t)
+	// No reset record ever comes, so a short grace only ends the wait sooner.
+	r := newGPURigWithin(t, 2*time.Second) // product wait: Classify reads engine:lost once its grace passes with no reset record
 	h := f.host(t, newFakeLeases(), func(o *Options) { o.GPU = r.guard })
 	observed := awaitVideo(t, h, startVideo(t, h, videoRequest("job-1")), wire.VideoStateFailed, wire.VideoStateCompleted)
 	if observed.Status != wire.VideoStateFailed || observed.Reason != videoEngineLost {
@@ -292,13 +306,15 @@ func TestVideoRunTakesTheWakeLeaseThroughLeases(t *testing.T) {
 	}
 }
 
-// nextGPUFault is the next closed fault, or a failed test after 15 s.
-func nextGPUFault(t *testing.T, faults <-chan gpufault.Fault) gpufault.Fault {
+// nextFault closes the open fault's window and returns its record. A test
+// calls it once every request and engine it checks has joined the record.
+func (r *gpuRig) nextFault(t *testing.T) gpufault.Fault {
 	t.Helper()
+	r.guard.Flush()
 	select {
-	case f := <-faults:
+	case f := <-r.faults:
 		return f
-	case <-time.After(15 * time.Second):
+	case <-time.After(time.Until(testWaitEnd(t))):
 		t.Fatal("no fault was recorded")
 		return gpufault.Fault{}
 	}
@@ -306,7 +322,7 @@ func nextGPUFault(t *testing.T, faults <-chan gpufault.Fault) gpufault.Fault {
 
 func waitUntil(t *testing.T, ok func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := testWaitEnd(t)
 	for !ok() {
 		if time.Now().After(deadline) {
 			t.Fatal("condition not reached")

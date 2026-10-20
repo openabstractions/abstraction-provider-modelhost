@@ -2,14 +2,16 @@ package host
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
+	loan "github.com/openabstractions/abstraction-storage/go/abstraction/storage/loan"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,6 +21,7 @@ import (
 	"github.com/openabstractions/abstraction-provider-kit/go/enginehttp"
 	"github.com/openabstractions/abstraction-provider-kit/go/enginelaunch"
 	"github.com/openabstractions/abstraction-provider-kit/go/engineproc"
+	"github.com/openabstractions/abstraction-provider-kit/go/sandbox"
 	bridge "github.com/openabstractions/abstraction-provider-modelbridge/go/bridge"
 )
 
@@ -33,6 +36,9 @@ type Engine struct {
 	// Pin is the llama.cpp release Program belongs to. New reads
 	// PinnedEngine for this platform when it is zero.
 	Pin EnginePin
+	// gpuFamilies reads this computer's graphics families for the pin's
+	// Targets; nil reads gpufamily.Machine. Only tests set it.
+	gpuFamilies func() ([]string, error)
 	// Record is the engine folder's metadata record in this provider's
 	// private state, outside the folder (inference CONTRACT.md INF-F2).
 	Record string
@@ -45,6 +51,11 @@ type Engine struct {
 	Arguments []string
 	// Embeddings asks the engine to serve the embeddings endpoint as well.
 	Embeddings bool
+	// Borrowing is model residency (loan@1). When it is set and Pin.Loans, each launch
+	// borrows its model and the engine receives oa-loan:<N>: no model path,
+	// no model file handle (storage CONTRACT.md STO-N4). A failed borrow
+	// launches on the model file, with one record.
+	Borrowing loan.Borrowing
 	// Ready is the readiness stall budget; first genuine load phases reset it.
 	// Zero reads DefaultReady.
 	Ready time.Duration
@@ -52,11 +63,20 @@ type Engine struct {
 	// Windows. Zero leaves the established service default without a cap;
 	// the service chooses any nonzero value (MODELHOST-E1).
 	MemoryLimit uint64
-	// Stderr, when set, receives the engine's own output.
-	Stderr io.Writer
+	// logger is this provider's own logger, which takes each engine line as
+	// a record (KIT-P2) and the provider's records about each start; New
+	// sets it.
+	logger *slog.Logger
+	// tap, set by tests only, receives every byte the engine writes.
+	tap io.Writer
 	// Temp is the engine's private temporary folder, its TEMP and TMP
 	// (MODELHOST-L6). Empty reads engine-temp beside Record.
 	Temp string
+	// Sandboxed runs each launch where the kernel denies it the network
+	// (KIT-P7): on Windows in its launch set's AppContainer (containChat).
+	// modelhostd serve sets it; a launch the sandbox cannot hold runs
+	// without the deny, with its reason recorded, and is sampled.
+	Sandboxed bool
 	// Sockets is the folder each launch's private socket directory is made
 	// in (MODELHOST-L7). Empty reads the provider kit's fixed per-user root,
 	// enginelaunch.SocketRoot, whatever the state folder; tests name their
@@ -90,6 +110,13 @@ type Engine struct {
 	// contextLoad is the context plan this launch runs, nil for a model
 	// without one; the host records it for reloads and the fit fallback.
 	contextLoad *enginePlan
+	// prompts is the account's persisted prompt cache, nil for none
+	// (promptcache.go).
+	prompts *promptStore
+	// promptModel is the model content the persisted prompt cache binds,
+	// "<sha256 hex>:<bytes>": the explicit content pin, else the source's
+	// current hashed evidence for the launch's file. Empty keeps no cache.
+	promptModel string
 	// projector is the model's vision projector file the host resolved in
 	// the model's store, passed as --mmproj; empty for none. It is never a
 	// person's argument (EngineArguments refuses --mmproj).
@@ -103,6 +130,17 @@ type Engine struct {
 func engineOutput(out io.Writer, form devicelost.LineForm, deviceLost func(*Process, string)) (io.Writer, *engineproc.LostLine[*Process]) {
 	return engineproc.Output(out, form, deviceLost)
 }
+
+// recordEngine writes one INFO record of this provider about an engine start on
+// logger, when it has one.
+func recordEngine(logger *slog.Logger, msg string, attrs ...slog.Attr) {
+	if logger != nil {
+		logger.LogAttrs(context.Background(), slog.LevelInfo, msg, attrs...)
+	}
+}
+
+// record writes one INFO record of this provider about this engine.
+func (e Engine) record(msg string, attrs ...slog.Attr) { recordEngine(e.logger, msg, attrs...) }
 
 // socketParent is the folder launch directories are made in: Sockets, or
 // the provider kit's per-user socket root.
@@ -131,6 +169,9 @@ func (e Engine) accepts() bridge.Accepts { return bridge.FileOnly }
 // proves it again and holds it.
 func (e Engine) present(ctx context.Context) error {
 	if err := e.configured(); err != nil {
+		return err
+	}
+	if err := e.Pin.fits("llama.cpp "+e.Pin.Release, e.gpuFamilies); err != nil {
 		return err
 	}
 	if err := e.Files.Check(ctx, e.tree()); err != nil {
@@ -194,14 +235,20 @@ func (e Engine) filesRefusal(err error) *Refusal {
 // contained process tree is confirmed gone. Other platforms retain the
 // direct-child lifecycle.
 type Process struct {
-	cacheSlots      *cacheSlots
+	cacheSlots *cacheSlots
+	// prompts is this launch's persisted prompt cache, nil for none.
+	prompts         *enginePrompts
 	requestSettings requestSettingsByUse
 	answerReserve   answerReserve
 	loadProgress    *loadProgress
-	log             *engineLog
+	logger          *slog.Logger
 	owned           *engineproc.Process
-	id              int
-	exited          <-chan struct{}
+	loan            *engineLoan
+	// loadedBy and loadReason are what loaded this launch's model, for the
+	// model's row (router ResidentModel loaded_by and load_reason).
+	loadedBy, loadReason string
+	id                   int
+	exited               <-chan struct{}
 	// contains answers whether a process is in this engine's contained
 	// tree; the Windows job sets it. Without it no socket counts as the
 	// engine's, and the readiness check refuses.
@@ -237,6 +284,13 @@ type Process struct {
 	// fit hears a llama-server's allocation failure (MODELHOST-L9); nil
 	// for other engines.
 	fit *fitTap
+	// videoFormat is the output format a video engine writes in place of
+	// its preset's; empty writes the preset's.
+	videoFormat string
+	// sampled is why this engine runs without the kernel's network deny,
+	// empty for one the kernel denies (KIT-P7); its sockets are then read
+	// at readiness and every watch while it runs.
+	sampled string
 }
 
 // startOwned starts spec through the provider kit (KIT-P1, KIT-P3).
@@ -283,11 +337,15 @@ func FreePort() (int, error) { return engineproc.FreePort() }
 
 var newSocketDir = enginelaunch.NewSocketDir
 
+var newSocketDirAdmitting = enginelaunch.NewSocketDirAdmitting
+
 // leaseGrant is the lease an engine starts under: the file's size, size
-// bytes, admitted on resource (MODELHOST-H1).
+// bytes, admitted on resource (MODELHOST-H1), and the lease's id once the
+// holder granted it, which the engine's borrow names (STO-N8).
 type leaseGrant struct {
 	resource string
 	size     int64
+	lease    string
 }
 
 // start runs one engine for modelPath under alias, serving on a socket in a
@@ -297,10 +355,13 @@ type leaseGrant struct {
 // (enginePlacement, MODELHOST-L9). The engine folder is proven against the
 // pin and held, and the launch directory kept, until the engine's exit is
 // confirmed; an unconfirmed exit keeps both (INF-F4, MODELHOST-L7).
-func (e Engine) start(modelPath, alias string, grant leaseGrant) (*Process, error) {
+func (e Engine) start(modelPath, manifest, alias string, grant leaseGrant) (*Process, error) {
 	prepareStarted := time.Now()
 	if err := e.configured(); err != nil {
 		return nil, refuse(NoEngine, "%v", err)
+	}
+	if err := e.Pin.fits("llama.cpp "+e.Pin.Release, e.gpuFamilies); err != nil {
+		return nil, err
 	}
 	extra, err := EngineArguments(e.Arguments)
 	if err != nil {
@@ -323,13 +384,9 @@ func (e Engine) start(modelPath, alias string, grant leaseGrant) (*Process, erro
 	if err != nil {
 		return nil, refuse(Unavailable, "%v", err)
 	}
-	endpoint, err := newSocketDir(parent)
-	if err != nil {
-		if errors.Is(err, enginelaunch.ErrSocketTransport) {
-			return nil, refuse(EngineUnreachable, "the engine socket: %v", err)
-		}
-		return nil, refuse(Unavailable, "the engine socket: %v", err)
-	}
+	// The launch directory is made once the launch's container is known,
+	// which admits it there (KIT-P7); until then there is none to remove.
+	var endpoint *enginelaunch.SocketDir
 	removeEndpoint := func() error {
 		err := endpoint.Remove()
 		return err
@@ -344,13 +401,28 @@ func (e Engine) start(modelPath, alias string, grant leaseGrant) (*Process, erro
 		reportEndpoint(removeEndpoint())
 		return nil, e.filesRefusal(err)
 	}
+	// An engine OA builds borrows its model from residency and receives
+	// oa-loan:<N> (STO-N4); a refused borrow reads the model file.
+	lent, borrowErr := e.borrow(manifest, alias, grant.lease)
+	if borrowErr != nil && !errors.Is(borrowErr, errNoLoan) {
+		e.record("model loan refused; the engine reads the model file", slog.String("model", alias), slog.String("error", borrowErr.Error()))
+		if e.report != nil {
+			e.report(fmt.Errorf("%w; the engine reads the model file", borrowErr))
+		}
+	}
+	dropLoan := func() {
+		if lent != nil {
+			lent.close()
+		}
+	}
 	var modelHold *programfiles.Hold
-	if e.modelPin != nil {
+	if e.modelPin != nil && lent == nil {
 		placed := *e.modelPin
 		placed.Path = modelPath
 		modelHold, err = e.Files.LaunchPlaced(context.Background(), "GGUF "+alias, []programfiles.Placed{placed}, e.modelRecord)
 		if err != nil {
 			cleanupErr := errors.Join(hold.Release(), removeEndpoint())
+			dropLoan()
 			if plain := placedProblem(err, downloadChatAgain); plain != "" && cleanupErr == nil {
 				return nil, refuse(Unavailable, "%s", plain)
 			}
@@ -365,6 +437,63 @@ func (e Engine) start(modelPath, alias string, grant leaseGrant) (*Process, erro
 		}
 		return errors.Join(hold.Release(), modelErr)
 	}
+	// The kernel denies the engine the network (KIT-P7, MODELHOST-L7): its
+	// AppContainer on Windows, made for this model at its first launch. A
+	// launch the sandbox cannot hold runs without the deny, with the
+	// reason recorded, and its sockets are sampled while it runs.
+	byPath := ""
+	if lent == nil {
+		byPath = modelPath
+	}
+	var contained *sandbox.Launch
+	var containErr error
+	if e.Sandboxed {
+		contained, containErr = e.containChat(byPath, e.projector)
+	}
+	sampled := ""
+	switch {
+	case contained != nil:
+	case !e.Sandboxed:
+		sampled = "this provider was started without the engine sandbox"
+	case containErr != nil:
+		sampled = "the engine sandbox could not hold this launch: " + containErr.Error()
+	case !denyByStart():
+		sampled = "this platform has no engine sandbox"
+	}
+	container := ""
+	if contained != nil {
+		container = contained.SID
+	}
+	releaseSandbox := func() {
+		if contained != nil {
+			contained.Close()
+		}
+	}
+	if sampled != "" {
+		e.record("engine network", slog.String("model", alias), slog.String("deny", "sampled"), slog.String("reason", sampled))
+	} else {
+		e.record("engine network", slog.String("model", alias), slog.String("deny", "kernel"))
+	}
+	if container != "" {
+		endpoint, err = newSocketDirAdmitting(parent, container)
+	} else {
+		endpoint, err = newSocketDir(parent)
+	}
+	if err == nil && container != "" {
+		// A contained engine's temporary folder is its launch folder, which
+		// admits this container alone and goes with the launch: no folder
+		// is written by two launches, contained or not.
+		env = withTemp(env, endpoint.Dir)
+	}
+	if err != nil {
+		releaseSandbox()
+		cleanupErr := release()
+		dropLoan()
+		if errors.Is(err, enginelaunch.ErrSocketTransport) {
+			return nil, refuse(EngineUnreachable, "the engine socket: %v", errors.Join(err, cleanupErr))
+		}
+		return nil, refuse(Unavailable, "the engine socket: %v", errors.Join(err, cleanupErr))
+	}
 	if e.beforeLaunch != nil {
 		e.beforeLaunch(endpoint)
 	}
@@ -374,7 +503,13 @@ func (e Engine) start(modelPath, alias string, grant leaseGrant) (*Process, erro
 	// when --host ends in ".sock" and ignores the port then. --no-webui
 	// keeps the bundled web UI off; the per-launch key in the environment
 	// closes every other route to callers without it (MODELHOST-L8).
-	args := []string{"--model", modelPath, "--host", endpoint.Socket, "--no-webui"}
+	modelArgument := modelPath
+	var inherit []uintptr
+	if lent != nil {
+		modelArgument, inherit = lent.argument, lent.inherit
+		e.record("model loan", slog.String("model", alias), slog.String("loan", lent.id), slog.String("manifest", lent.model))
+	}
+	args := []string{"--model", modelArgument, "--host", endpoint.Socket, "--no-webui"}
 	if alias != "" {
 		args = append(args, "--alias", alias)
 	}
@@ -387,6 +522,10 @@ func (e Engine) start(modelPath, alias string, grant leaseGrant) (*Process, erro
 	args = append(args, enginePlacement(grant.resource, grant.size, extra)...)
 	args = append(args, extra...)
 	args = append(args, e.cacheRecipe().arguments()...)
+	prompts := e.promptsFor(args, endpoint.Dir)
+	if prompts != nil {
+		args = append(args, "--slot-save-path", prompts.staging)
+	}
 	args = append(args, e.fixture...)
 	var started *Process
 	client, err := enginehttp.NewUnixClient(endpoint.Socket, func(server identity.Process) (bool, error) {
@@ -399,53 +538,56 @@ func (e Engine) start(modelPath, alias string, grant leaseGrant) (*Process, erro
 		endpointErr := removeEndpoint()
 		reportEndpoint(endpointErr)
 		cleanupErr := errors.Join(release(), endpointErr)
+		dropLoan()
+		releaseSandbox()
 		return nil, refuse(Unavailable, "the engine client: %v", errors.Join(err, cleanupErr))
 	}
 	model := alias
 	if model == "" {
 		model = filepath.Base(modelPath)
 	}
-	// Each model keeps bounded output in provider state across restarts.
-	// The hash is a filename, never a model path supplied by the caller.
-	logID := sha256.Sum256([]byte(model))
-	log, err := openEngineLog(filepath.Join(filepath.Dir(e.Record), "logs", fmt.Sprintf("llama-%x.log", logID[:8])), engineLogBytes)
-	if err != nil {
-		cleanupErr := errors.Join(release(), removeEndpoint())
-		return nil, refuse(Unavailable, "the engine log: %v", errors.Join(err, cleanupErr))
-	}
-	// Arguments include effective placement and the pinned model locator;
-	// the launch key remains in the environment and is never logged.
-	_, logErr := fmt.Fprintf(log, "%s phase=launch prepare_ms=%d release=%q model=%q args=%q\n", time.Now().UTC().Format(time.RFC3339Nano), time.Since(prepareStarted).Milliseconds(), e.Pin.Release, model, args)
-	if logErr != nil {
-		cleanupErr := errors.Join(log.Close(), release(), removeEndpoint())
-		return nil, refuse(Unavailable, "the engine log: %v", errors.Join(logErr, cleanupErr))
-	}
-	var outputWriter io.Writer = log
-	if e.Stderr != nil {
-		outputWriter = io.MultiWriter(log, e.Stderr)
-	}
-	progress := &loadProgress{out: outputWriter, publish: e.loadPhase}
+	// Each line the engine writes is one record of this provider, the line
+	// under output.private (KIT-P2). Arguments include effective placement
+	// and the pinned model locator, kept private too; the launch key
+	// remains in the environment and is never logged.
+	log := newEngineLog(e.logger, e.Program)
+	e.record("engine launch", slog.String("engine", "llama-server"), slog.String("model", model),
+		slog.String("release", e.Pin.Release), slog.Int64("prepare_ms", time.Since(prepareStarted).Milliseconds()),
+		slog.String("args.private", fmt.Sprintf("%q", args)))
+	progress := &loadProgress{out: e.tap, publish: e.loadPhase}
 	fit := newFitTap(progress)
 	output, lost := engineOutput(fit, devicelost.LlamaServer, e.deviceLost)
-	p, err := startOwnedProcess(ownedSpec{Program: e.Program, Args: args, Env: env, Output: output,
-		MemoryLimit: e.MemoryLimit,
-		Engine:      "llama-server", Model: model, Exited: e.exited})
+	p, err := startOwnedProcess(ownedSpec{Program: e.Program, Args: args, Env: env, Output: output, Log: log,
+		MemoryLimit: e.MemoryLimit, Inherit: inherit, Container: container, DenyNetwork: sampled == "",
+		Engine: "llama-server", Model: model, Exited: e.exited})
 	if err != nil {
-		if closeErr := log.Close(); closeErr != nil && e.report != nil {
-			e.report(closeErr)
-		}
+		dropLoan()
 		//unchecked: the start failure is the error returned; a failed close leaves only read-shared handles
 		release()
 		reportEndpoint(removeEndpoint())
+		releaseSandbox()
+		if container != "" {
+			return nil, refuse(EngineSandbox, "the engine's start in its sandbox: %v", err)
+		}
 		return nil, err
 	}
+	// The child holds the loan handles. The document remains unreadable
+	// until the holder has attempted to bind this exact process.
+	if lent != nil {
+		lent.closeCopies()
+		p.loan = lent
+	}
+	p.loadedBy, p.loadReason = loadedBy(lent, borrowErr)
+	e.record("model loaded", slog.String("model", alias), slog.String("by", p.loadedBy), slog.String("reason", p.loadReason))
 	started = p
+	p.sampled = sampled
+	p.prompts = prompts
 	// A model file this launch hashed in full is in the file cache already
 	// (MODELHOST-L10).
-	if modelHold == nil || modelHold.Hashed() == 0 {
-		startWarming([]string{modelPath}, p.exited, log)
+	if lent == nil && (modelHold == nil || modelHold.Hashed() == 0) {
+		startWarming([]string{modelPath}, p.exited, e.logger)
 	}
-	p.log = log
+	p.logger = e.logger
 	p.fit = fit
 	p.loadProgress = progress
 	p.endpoint = endpoint
@@ -456,12 +598,27 @@ func (e Engine) start(modelPath, alias string, grant leaseGrant) (*Process, erro
 	go func() {
 		<-p.exited
 		defer close(cleaned)
-		_, logErr := fmt.Fprintf(log, "%s phase=exit elapsed_ms=%d\n", time.Now().UTC().Format(time.RFC3339Nano), time.Since(prepareStarted).Milliseconds())
-		p.cleanupErr = errors.Join(release(), removeEndpoint(), logErr, log.Close())
+		p.loan.close()
+		p.cleanupErr = errors.Join(release(), removeEndpoint())
+		// The sandbox's hold ends with the engine (KIT-S3).
+		releaseSandbox()
 		p.reportCleanup(p.cleanupErr, e.report)
 	}()
 	lost.Bind(p)
 	return p, nil
+}
+
+// withTemp is env with TEMP and TMP naming dir.
+func withTemp(env []string, dir string) []string {
+	out := make([]string, 0, len(env))
+	for _, item := range env {
+		name, _, _ := strings.Cut(item, "=")
+		if strings.EqualFold(name, "TEMP") || strings.EqualFold(name, "TMP") {
+			item = name + "=" + dir
+		}
+		out = append(out, item)
+	}
+	return out
 }
 
 // errEnginePeer is a readiness that met a server on the engine's socket
@@ -536,26 +693,33 @@ func (p *Process) waitCleanup(deadline time.Time) error {
 	if p == nil || p.cleaned == nil {
 		return nil
 	}
+	if !waitEngineCleanup(p.cleaned, deadline) {
+		return errCleanupPending
+	}
+	return p.cleanupErr
+}
+
+func waitEngineCleanup(cleaned <-chan struct{}, deadline time.Time) bool {
 	remaining := time.Until(deadline)
 	if remaining <= 0 {
 		select {
-		case <-p.cleaned:
-			return p.cleanupErr
+		case <-cleaned:
+			return true
 		default:
-			return errCleanupPending
+			return false
 		}
 	}
 	timer := time.NewTimer(remaining)
 	defer timer.Stop()
 	select {
-	case <-p.cleaned:
-		return p.cleanupErr
+	case <-cleaned:
+		return true
 	case <-timer.C:
 		select {
-		case <-p.cleaned:
-			return p.cleanupErr
+		case <-cleaned:
+			return true
 		default:
-			return errCleanupPending
+			return false
 		}
 	}
 }

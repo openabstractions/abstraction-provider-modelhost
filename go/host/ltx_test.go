@@ -3,6 +3,7 @@ package host
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -102,7 +103,7 @@ func TestLTXPresetsAreTheKnownGoodCommand(t *testing.T) {
 	for _, f := range LTX25.Files {
 		where[f.Name] = filepath.Join(models, f.Name)
 	}
-	server, err := (VideoEngine{Set: LTX25}).arguments(41000, where)
+	server, err := (VideoEngine{Set: LTX25}).arguments(41000, "", where)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,7 +234,7 @@ func TestLTXPresetsAreTheKnownGoodCommand(t *testing.T) {
 // gpuDispatchArg reports an argument the sd.cpp GPU dispatch row adds to
 // every engine (resource RES-G5).
 func gpuDispatchArg(word string) bool {
-	args, err := (VideoEngine{Set: FastWan22TI2V5B}).arguments(41000, map[string]string{
+	args, err := (VideoEngine{Set: FastWan22TI2V5B}).arguments(41000, "", map[string]string{
 		FastWan22TI2V5B.Files[0].Name: filepath.Join(string(filepath.Separator), "a"),
 		FastWan22TI2V5B.Files[1].Name: filepath.Join(string(filepath.Separator), "b"),
 		FastWan22TI2V5B.Files[2].Name: filepath.Join(string(filepath.Separator), "c")})
@@ -262,4 +263,56 @@ func sigmaList(sigmas []float64) string {
 		parts[i] = fmt.Sprint(v)
 	}
 	return strings.Join(parts, ",")
+}
+
+// Ruling 2026-11-28, amendment "the upscaler folder": OA's build gets the
+// held upscaler by file, under the name requests use, and no folder; the
+// publisher's fallback gets the folder.
+func TestArgsNameTheUpscalerByFile(t *testing.T) {
+	models := t.TempDir()
+	where := map[string]string{}
+	for _, f := range LTX25.Files {
+		where[f.Name] = filepath.Join(models, f.Name)
+	}
+	upscaler := where[LTXUpscaler+".safetensors"]
+	oa, err := (VideoEngine{Set: LTX25}).arguments(0, "oa-endpoint:7", where)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := slices.Index(oa, "--hires-upscaler-file")
+	if at < 0 || at+1 >= len(oa) || oa[at+1] != LTXUpscaler+"="+upscaler || slices.Contains(oa, "--hires-upscalers-dir") {
+		t.Fatalf("OA's build: %q", oa)
+	}
+	publisher, err := (VideoEngine{Set: LTX25}).arguments(41000, "", where)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at = slices.Index(publisher, "--hires-upscalers-dir")
+	if at < 0 || at+1 >= len(publisher) || publisher[at+1] != models || slices.Contains(publisher, "--hires-upscaler-file") {
+		t.Fatalf("the publisher's build: %q", publisher)
+	}
+}
+
+// Ruling 2026-11-28, amendment "the upscaler folder": OA's build's sandbox
+// is granted read on each model file the launch holds, the upscaler
+// included, and on no folder.
+func TestContainedVideoGrantsNoFolder(t *testing.T) {
+	models := t.TempDir()
+	where := map[string]string{}
+	for _, f := range LTX25.Files {
+		where[f.Name] = filepath.Join(models, f.Name)
+		if err := os.WriteFile(where[f.Name], []byte(f.Name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reads := containedReads(LTX25, where)
+	if len(reads) != len(LTX25.Files) {
+		t.Fatalf("reads %q", reads)
+	}
+	for i, read := range reads {
+		info, err := os.Stat(read)
+		if err != nil || !info.Mode().IsRegular() || read != where[LTX25.Files[i].Name] {
+			t.Fatalf("the sandbox would read %s, which is no held model file: %v", read, err)
+		}
+	}
 }

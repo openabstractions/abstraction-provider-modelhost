@@ -2,12 +2,12 @@ package host
 
 import (
 	"context"
+	logwire "github.com/openabstractions/abstraction-logging/go/abstraction/logging"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/openabstractions/abstraction-facade/go/programfiles"
 	"github.com/openabstractions/abstraction-identity/go/trustedpath"
@@ -17,16 +17,12 @@ import (
 // MODELHOST-L10: a llama-server launch warms its model file and logs it.
 func TestLaunchWarmsTheModelFile(t *testing.T) {
 	requireEnginePeer(t)
-	h := composed(t, newFakeLeases(), nil)
+	h, records := composedRecording(t, newFakeLeases(), nil)
 	if _, err := h.Ensure(context.Background(), "tiny:1b"); err != nil {
 		t.Fatal(err)
 	}
 	defer h.Unload("tiny:1b", "test")
-	logs, err := filepath.Glob(filepath.Join(filepath.Dir(h.options.Engine.Record), "logs", "llama-*.log"))
-	if err != nil || len(logs) != 1 {
-		t.Fatalf("logs %v %v", logs, err)
-	}
-	awaitLogLine(t, logs[0], "phase=warm ", " GB in ")
+	awaitWarmRecord(t, records)
 }
 
 // MODELHOST-L10: an sd-server launch warms the set's files after the proof
@@ -43,29 +39,20 @@ func TestVideoLaunchWarmsTheModelSet(t *testing.T) {
 	oldMemory := availableMemory
 	availableMemory = func() int64 { return 1 << 30 }
 	defer func() { availableMemory = oldMemory }()
-	h := f.host(t, newFakeLeases(), nil)
+	h, records := f.recordingHost(t, newFakeLeases(), nil)
 	op := startVideo(t, h, videoRequest("job-warm"))
 	if observed := awaitVideo(t, h, op, wire.VideoStateCompleted, wire.VideoStateFailed); observed.Status != wire.VideoStateCompleted {
 		t.Fatalf("observed %+v", observed)
 	}
-	awaitLogLine(t, f.engine.Log, "phase=warm ", " GB in ")
+	awaitWarmRecord(t, records)
 }
 
-func awaitLogLine(t *testing.T, path string, words ...string) {
+// awaitWarmRecord waits for the provider's record of a finished warm.
+func awaitWarmRecord(t *testing.T, records *loadRecords) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		body, _ := os.ReadFile(path)
-		for _, line := range strings.Split(string(body), "\n") {
-			if containsAll(line, words) {
-				return
-			}
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("%s has no line with %q: %s", path, words, body)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	records.await(t, func(r logwire.Record) bool {
+		return r.Msg == "model warm" && strings.Contains(r.Attrs["result"], " GB in ") && r.Attrs["bytes"] != ""
+	})
 }
 
 func containsAll(line string, words []string) bool {

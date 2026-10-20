@@ -110,7 +110,7 @@ func visionLeaf(t *testing.T, engine, runtimeProgram string) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(model.Close)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithDeadline(context.Background(), testWaitEnd(t))
 	model.RefreshFacts(ctx)
 	cancel()
 	root := t.TempDir()
@@ -125,7 +125,7 @@ func visionLeaf(t *testing.T, engine, runtimeProgram string) string {
 		t.Fatal(err)
 	}
 	endpoint := endpointFor(t)
-	served, err := Listen(endpoint, provider, runtimeProgram)
+	served, err := listenAt(t, endpoint, provider, runtimeProgram)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +169,7 @@ func TestChat3ImageReachesTheEngineAndCapabilitiesReachTheRouter(t *testing.T) {
 		t.Fatal(err)
 	}
 	routes := router.New(native)
-	surveyCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	surveyCtx, cancel := context.WithDeadline(context.Background(), testWaitEnd(t))
 	defer cancel()
 	if err := routes.SurveyContext(surveyCtx); err != nil {
 		t.Fatal(err)
@@ -179,7 +179,7 @@ func TestChat3ImageReachesTheEngineAndCapabilitiesReachTheRouter(t *testing.T) {
 		t.Fatalf("alias capabilities %+v", caps)
 	}
 	if r := caps.Reasoning; r == nil || !r.Budget || len(r.Efforts) != 4 || r.DefaultEffort == nil || *r.DefaultEffort != "medium" ||
-		!slices.Equal(caps.Extensions, []string{router.ExtensionLlamaCppEnableThinking, router.ExtensionLlamaCppReasoningBudget}) {
+		!slices.Equal(caps.Extensions, []string{"sampling/frequency_penalty", "sampling/presence_penalty", "sampling/seed", "sampling/top_p", router.ExtensionLlamaCppEnableThinking, router.ExtensionLlamaCppReasoningBudget}) {
 		t.Fatalf("alias reasoning %+v extensions %v", caps.Reasoning, caps.Extensions)
 	}
 
@@ -214,7 +214,7 @@ func TestChat3ImageReachesTheEngineAndCapabilitiesReachTheRouter(t *testing.T) {
 	}
 	var text strings.Builder
 	var end *wire.ChatResult
-	observeCtx, done := context.WithTimeout(context.Background(), 30*time.Second)
+	observeCtx, done := context.WithDeadline(context.Background(), testWaitEnd(t))
 	defer done()
 	for cursor := int64(0); end == nil && observeCtx.Err() == nil; {
 		page := mediator.ObserveV3(observeCtx, subject, a.Request, cursor, 256, 65536, 1000)

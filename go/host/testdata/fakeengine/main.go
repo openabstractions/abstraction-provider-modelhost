@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -38,6 +39,7 @@ func main() {
 		panic(initialLoadErr)
 	}
 	model := flag.String("model", "", "the model file this engine was told to load")
+	loanArgument := flag.Bool("fake-loan-argument", false, "accept a loan argument and leave the pipe for the fixture observer")
 	alias := flag.String("alias", "", "the name it answers under")
 	host := flag.String("host", "127.0.0.1", "")
 	port := flag.Int("port", 0, "")
@@ -54,6 +56,7 @@ func main() {
 	envFile := flag.String("fake-env-file", "", "write the environment's names here")
 	argsFile := flag.String("fake-args-file", "", "write the command line here")
 	pidFile := flag.String("fake-pid-file", "", "write this engine's process id here")
+	requestFile := flag.String("fake-request-file", "", "append the path of each request this engine serves here")
 	noListen := flag.Bool("fake-no-listen", false, "start without serving, as an engine whose socket path another process took")
 	warmFile := flag.String("fake-warm-file", "", "append the prompt length of each /completion here")
 	tokenizeDelay := flag.Duration("fake-tokenize-delay", 0, "delay /tokenize until elapsed or its caller cancels")
@@ -145,13 +148,20 @@ func main() {
 		}
 	}
 	// llama-server b10825 serves AF_UNIX when --host ends in ".sock" and
-	// ignores the port then (tools/server/server-http.cpp:438-444).
+	// ignores the port then (llama.cpp/tools/server/server-http.cpp:438-444).
 	socket := strings.HasSuffix(*host, ".sock")
 	if *model == "" || (*port == 0 && !socket) {
 		fmt.Fprintln(os.Stderr, "fakeengine: --model, and --port or a .sock --host, are required")
 		os.Exit(2)
 	}
-	if _, err := os.Stat(*model); err != nil {
+	if *loanArgument {
+		spelling, named := strings.CutPrefix(*model, "oa-loan:")
+		handle, err := strconv.ParseUint(spelling, 10, 63)
+		if !named || err != nil || handle == 0 || strconv.FormatUint(handle, 10) != spelling {
+			fmt.Fprintln(os.Stderr, "fakeengine: expected one nonzero loan argument")
+			os.Exit(2)
+		}
+	} else if _, err := os.Stat(*model); err != nil {
 		fmt.Fprintf(os.Stderr, "fakeengine: %v\n", err)
 		os.Exit(2)
 	}
@@ -234,6 +244,17 @@ func main() {
 			ReasoningBudget    int            `json:"reasoning_budget_tokens"`
 			ReasoningMessage   string         `json:"reasoning_budget_message"`
 			ChatTemplateKwargs map[string]any `json:"chat_template_kwargs"`
+			// Tools are answered as llama-server b10825 answers them: a
+			// tool_choice it reads only as a string ("required" forces a
+			// call; an object reads as auto), and parallel_tool_calls true
+			// lets it call every offered tool, else only the first.
+			Tools []struct {
+				Function struct {
+					Name string `json:"name"`
+				} `json:"function"`
+			} `json:"tools"`
+			ToolChoice json.RawMessage `json:"tool_choice"`
+			Parallel   bool            `json:"parallel_tool_calls"`
 		}
 		json.NewDecoder(r.Body).Decode(&body)
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -269,6 +290,25 @@ func main() {
 			if flusher != nil {
 				flusher.Flush()
 			}
+		}
+		var choice string
+		if json.Unmarshal(body.ToolChoice, &choice) == nil && choice == "required" && len(body.Tools) > 0 {
+			calls := body.Tools[:1]
+			if body.Parallel {
+				calls = body.Tools
+			}
+			for i, tool := range calls {
+				chunk(map[string]any{"choices": []map[string]any{{"delta": map[string]any{"tool_calls": []map[string]any{{
+					"index": i, "id": fmt.Sprintf("call_%d", i), "type": "function",
+					"function": map[string]any{"name": tool.Function.Name, "arguments": "{}"}}}}}}})
+			}
+			chunk(map[string]any{"choices": []map[string]any{{"delta": map[string]any{}, "finish_reason": "tool_calls"}},
+				"usage": map[string]any{"prompt_tokens": 3, "completion_tokens": len(calls)}})
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return
 		}
 		generated := 3
 		if body.ReasoningEffort != nil {
@@ -366,7 +406,17 @@ func main() {
 	// llama-server with LLAMA_API_KEY answers 401 to every route but its
 	// public ones (/health, /models) without "Authorization: Bearer KEY".
 	key := os.Getenv("LLAMA_API_KEY")
+	var requestMu sync.Mutex
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if *requestFile != "" {
+			requestMu.Lock()
+			if f, err := os.OpenFile(*requestFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+				//unchecked: a lost line reads as a request the test did not see; the test fails on what it sees
+				fmt.Fprintln(f, r.URL.Path)
+				f.Close()
+			}
+			requestMu.Unlock()
+		}
 		public := r.URL.Path == "/health" || r.URL.Path == "/v1/health" || r.URL.Path == "/models" || r.URL.Path == "/v1/models"
 		if key != "" && !public && r.Header.Get("Authorization") != "Bearer "+key {
 			w.WriteHeader(http.StatusUnauthorized)

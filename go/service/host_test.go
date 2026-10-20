@@ -95,7 +95,7 @@ func buildFakeEngine(t *testing.T, buildOptions ...string) string {
 		name += ".exe"
 	}
 	target := filepath.Join(t.TempDir(), name)
-	args := append([]string{"build"}, buildOptions...)
+	args := append([]string{"build", "-buildvcs=false"}, buildOptions...)
 	build := exec.Command("go", append(args, "-o", target, "../host/testdata/fakeengine")...)
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build fakeengine: %v\n%s", err, out)
@@ -119,7 +119,7 @@ func pinnedEngine(t *testing.T, program string) host.Engine {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(sockets) })
-	e := host.Engine{Program: program, Ready: 30 * time.Second, Record: filepath.Join(t.TempDir(), "engine.files"),
+	e := host.Engine{Program: program, Ready: time.Until(testWaitEnd(t)), Record: filepath.Join(t.TempDir(), "engine.files"),
 		Sockets: filepath.Join(sockets, "s"), Files: programfiles.NewVerifier(programfiles.Options{ACL: openACL{}})}
 	if program == "" {
 		return e
@@ -192,7 +192,7 @@ func serveTransport(t *testing.T, engine, runtimeProgram string, configure ...fu
 		t.Fatal(err)
 	}
 	endpoint := endpointFor(t)
-	served, err := Listen(endpoint, provider, runtimeProgram)
+	served, err := listenAt(t, endpoint, provider, runtimeProgram)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +215,7 @@ func TestSameAccountOtherProgramCannotCallModelHost(t *testing.T) {
 }
 
 func TestListenRequiresRuntimeProgram(t *testing.T) {
-	if h, err := Listen(endpointFor(t), nil); h != nil || err == nil {
+	if h, err := Listen(nil); h != nil || err == nil {
 		t.Fatalf("Listen without designation = %v, %v", h, err)
 	}
 }
@@ -315,4 +315,16 @@ func TestChatRefusesWithTheHostsOwnWord(t *testing.T) {
 	if admission.Outcome != wire.StartOutcomeUnavailable || admission.Reason != host.NoEngine {
 		t.Fatalf("start %+v, wanted unavailable with reason %s", admission, host.NoEngine)
 	}
+}
+
+// listenAt is Listen on a test runtime leaf that this process admits itself
+// on and that calls to endpoint reach.
+func listenAt(t *testing.T, endpoint string, provider *inference.Provider, runtimePrograms ...string) (*Host, error) {
+	t.Helper()
+	leafDone, err := listen.UseTestRuntimeLeaf(endpoint)
+	if err != nil {
+		return nil, err
+	}
+	t.Cleanup(leafDone)
+	return Listen(provider, runtimePrograms...)
 }

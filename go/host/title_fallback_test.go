@@ -50,7 +50,7 @@ func TestATitleMovesToTheSmallestModelThatFits(t *testing.T) {
 
 	route := router.OpenAICompatible("modelhost", h.Base("main:30b"), "/v1", h.Models())
 	route.Profiles = []string{router.ProfileChat}
-	provider, err := inference.New(inference.Config{ChatLogicalOwner: "modelhost", Router: router.New(route), HTTP: EngineClient(h, nil),
+	provider, err := newEngineProvider(inference.Config{ChatLogicalOwner: "modelhost", Router: router.New(route), HTTP: EngineClient(h, nil),
 		Decide: func(context.Context, inference.Subject, string, string) (string, error) { return "permitted", nil },
 		Apply: func(context.Context, inference.Subject, string, string, string) (map[string]string, string) {
 			return nil, "applied"
@@ -127,7 +127,7 @@ func TestATitleMovesToTheSmallestModelThatFits(t *testing.T) {
 	h.Unload("tiny:135m", "test")
 	book.setHeld(true)
 	outcome, cause, _ = title("title-held")
-	if outcome != wire.ChatResultOutcomeFailed || cause != "upstream:503" || h.Loaded("tiny:135m") || h.Loaded("small:1b") {
+	if outcome != wire.ChatResultOutcomeFailed || cause != slotHeldCause || h.Loaded("tiny:135m") || h.Loaded("small:1b") {
 		t.Fatalf("title on a full card: %s %s, tiny %v small %v; want upstream:503 and nothing loaded", outcome, cause, h.Loaded("tiny:135m"), h.Loaded("small:1b"))
 	}
 	unchanged("title on a full card")

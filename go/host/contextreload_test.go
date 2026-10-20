@@ -109,30 +109,23 @@ func TestContextChangeDuringARequestWaitsForIt(t *testing.T) {
 	}
 }
 
-// A load at the planned size that fails for lack of memory retries once at
-// the next smaller size.
-func TestContextFitFailureRetriesAtTheNextSmallerSize(t *testing.T) {
+// A load at the planned size that does not fit is refused with the next
+// smaller size offered, and nothing lowers the context (ruling BB §2).
+func TestContextFitFailureOffersTheNextSmallerSize(t *testing.T) {
 	var chosen, active atomic.Int64
 	// The engine fails above 262144 tokens: the automatic 2 x 262144 does
-	// not fit, and 2 x 131072 does.
-	h, launched := contextHost(t, &chosen, &active, "--fake-fail-above-ctx", "262144")
-	if _, err := h.Ensure(context.Background(), "tiny:1b"); err != nil {
-		t.Fatalf("the smaller retry did not load: %v", err)
+	// not fit.
+	h, _ := contextHost(t, &chosen, &active, "--fake-fail-above-ctx", "262144")
+	_, err := h.Ensure(context.Background(), "tiny:1b")
+	if WordOf(err) != EngineDoesNotFit || !strings.Contains(err.Error(), "context of 131072 tokens") {
+		t.Fatalf("load %v, want %s offering 131072 tokens", err, EngineDoesNotFit)
 	}
-	if ctx, parallel := launched(); ctx != "262144" || parallel != "2" {
-		t.Fatalf("retry --ctx-size %s --parallel %s, want 131072 in each of two slots", ctx, parallel)
-	}
-	if got := h.contextLimit(contextFamily); got != 131072 {
-		t.Fatalf("fallback limit %d", got)
-	}
-	// A new choice ends the fallback.
-	h.ContextChanged(contextFamily)
-	if got := h.contextLimit(contextFamily); got != 0 {
-		t.Fatalf("fallback limit %d after a new choice", got)
+	if got := h.LoadedContexts()["tiny:1b"]; got != 0 {
+		t.Fatalf("a refused load reports context %d", got)
 	}
 }
 
-// A model already at its smallest size has no smaller retry.
+// A model already at its smallest size offers nothing smaller.
 func TestContextFitFailureAtTheSmallestSizeFails(t *testing.T) {
 	var chosen, active atomic.Int64
 	chosen.Store(32768)

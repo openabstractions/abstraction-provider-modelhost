@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -154,8 +155,8 @@ func warmOrder(set VideoModelSet, where map[string]string) []string {
 }
 
 // startWarming warms paths on a goroutine until done or until stop closes,
-// and writes the outcome as one line to log when log is not nil.
-func startWarming(paths []string, stop <-chan struct{}, log io.Writer) {
+// and writes the outcome as one record on logger, the provider's own.
+func startWarming(paths []string, stop <-chan struct{}, logger *slog.Logger) {
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
 		select {
@@ -167,9 +168,7 @@ func startWarming(paths []string, stop <-chan struct{}, log io.Writer) {
 	go func() {
 		defer cancel()
 		r := warmFiles(ctx, paths)
-		if log != nil {
-			//unchecked: the line is diagnostic; the engine log keeps its own errors
-			fmt.Fprintf(log, "%s phase=warm %s\n", time.Now().UTC().Format(time.RFC3339Nano), r)
-		}
+		recordEngine(logger, "model warm", slog.Int64("bytes", r.Bytes), slog.Int64("elapsed_ms", r.Elapsed.Milliseconds()),
+			slog.String("result", r.String()))
 	}()
 }

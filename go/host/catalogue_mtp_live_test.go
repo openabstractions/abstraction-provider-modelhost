@@ -65,7 +65,7 @@ func TestLiveCatalogueMTPChat(t *testing.T) {
 		Engine: Engine{Program: program, Pin: pin, Record: EngineRecord(state, pin),
 			Arguments: []string{"--ctx-size", "32768", "--ubatch-size", "512", "--parallel", "1",
 				"--flash-attn", "on", "--no-mmap", "--spec-type", "draft-mtp", "--spec-draft-n-max", "3"},
-			Sockets: sockets, MemoryLimit: 48 << 30, Ready: 10 * time.Minute, Stderr: log},
+			Sockets: sockets, MemoryLimit: 48 << 30, Ready: 10 * time.Minute, tap: log},
 		Source: fakeSource{objects: map[string]Object{"live/mtp": {Store: "live", ID: "mtp", Path: model,
 			File: filepath.Base(model), Family: "qwen35moe", Size: info.Size()}}},
 		Leases: newFakeLeases(), Idle: time.Hour,
@@ -92,7 +92,7 @@ func TestLiveCatalogueMTPChat(t *testing.T) {
 	trace := &mtpChatTrace{}
 	client := EngineClient(h, func(err error) { t.Logf("engine client: %v", err) })
 	client.Transport = mtpTraceTransport{next: client.Transport, trace: trace}
-	provider, err = inference.New(inference.Config{
+	provider, err = newEngineProvider(inference.Config{
 		Router: r, Admit: modelhostAdmit(h),
 		Decide: func(context.Context, inference.Subject, string, string) (string, error) { return "permitted", nil },
 		Apply: func(context.Context, inference.Subject, string, string, string) (map[string]string, string) {

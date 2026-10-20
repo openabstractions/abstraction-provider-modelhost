@@ -43,16 +43,36 @@ func TestExecutionProgressProjectsDeclaredPhaseChanges(t *testing.T) {
 	}
 }
 
-func TestLoadingAdmissionAnswersBeforeTheStartClientBudget(t *testing.T) {
+func TestLoadingAdmissionAnswersByTheCallersDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond) // product wait: the caller's deadline under test
+	defer cancel()
 	started := time.Now()
-	word, ok := admitLoad(context.Background(), "chosen", func(ctx context.Context, name string) (string, error) {
+	word, ok := admitLoad(ctx, "chosen", func(ctx context.Context, name string) (string, error) {
 		if name != "chosen" {
 			t.Fatal(name)
 		}
 		<-ctx.Done()
 		return "", &host.Refusal{Word: "engine:loading"}
 	})
-	if ok || word != "engine:loading" || time.Since(started) > 2*time.Second {
+	if ok || word != "engine:loading" || time.Since(started) < 300*time.Millisecond || time.Since(started) > 5*time.Second {
 		t.Fatalf("admission %q %v after %s", word, ok, time.Since(started))
+	}
+}
+
+// A caller with a long deadline waits for a load that takes longer than a
+// second, and is admitted.
+func TestLoadingAdmissionWaitsForALoadWithinTheCallersDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute) // product wait: the caller's long deadline under test
+	defer cancel()
+	word, ok := admitLoad(ctx, "chosen", func(ctx context.Context, name string) (string, error) {
+		select {
+		case <-time.After(1200 * time.Millisecond): // product wait: a load longer than the old one-second bound
+			return "", nil
+		case <-ctx.Done():
+			return "", &host.Refusal{Word: "engine:loading"}
+		}
+	})
+	if !ok || word != "" {
+		t.Fatalf("a load within the caller's deadline read %q %v", word, ok)
 	}
 }

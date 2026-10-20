@@ -74,8 +74,10 @@ func chatSlotProvider(t *testing.T, slots int, engine http.RoundTripper) (*Host,
 		engines: map[string]*Process{"engine": {key: "fixture-key", cacheSlots: newCacheSlots(slots)}}}
 	route := router.OpenAICompatible("modelhost", h.Base("fixture"), "/v1", h.Models())
 	route.Profiles = []string{router.ProfileChat}
-	provider, err := inference.New(inference.Config{ChatLogicalOwner: "modelhost", Router: router.New(route), HTTP: engineClient(h, nil, engine),
-		Decide: func(context.Context, inference.Subject, string, string) (string, error) { return "permitted", nil },
+	client := engineClient(h, nil, engine)
+	provider, err := newEngineProvider(inference.Config{ChatLogicalOwner: "modelhost", Router: router.New(route), HTTP: client,
+		LocalHTTP: func(context.Context, *router.Host) (*http.Client, error) { return client, nil },
+		Decide:    func(context.Context, inference.Subject, string, string) (string, error) { return "permitted", nil },
 		Apply: func(context.Context, inference.Subject, string, string, string) (map[string]string, string) {
 			return nil, "applied"
 		},
@@ -124,6 +126,10 @@ func chatSlotProvider(t *testing.T, slots int, engine http.RoundTripper) (*Host,
 	return h, provider, subject, call
 }
 
+// slotHeldCause is the cause a held title ends with: the guard's 503 and its
+// diagnostic, which inference returns to the chat caller.
+var slotHeldCause = "upstream:503: " + errSlotHeld.Error()
+
 // OpenCode's title request carries no conversation (CC-OPENCODE-TITLE-MODEL).
 // On an engine with one resident slot it fails with upstream:503 without
 // reaching the engine, and the chat's next turn finds its prompt cache in the
@@ -133,7 +139,7 @@ func TestATitleNeverTakesTheOnlyResidentSlot(t *testing.T) {
 	if outcome, cause := call("turn one", "session", false); outcome != wire.ChatResultOutcomeCompleted {
 		t.Fatalf("turn one: %s %s", outcome, cause)
 	}
-	if outcome, cause := call("title", "", true); outcome != wire.ChatResultOutcomeFailed || cause != "upstream:503" {
+	if outcome, cause := call("title", "", true); outcome != wire.ChatResultOutcomeFailed || cause != slotHeldCause {
 		t.Fatalf("title on the only slot: %s %s, want failed upstream:503", outcome, cause)
 	}
 	if outcome, cause := call("turn two", "session", false); outcome != wire.ChatResultOutcomeCompleted {

@@ -117,7 +117,7 @@ func TestAnInterruptedTurnKeepsTheConversationsPromptCache(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("the interrupted turn never reached the engine")
 	}
-	if cancelled := provider.CancelV3(subject, admission.Request); cancelled.Outcome != wire.CancelOutcomeCancelled {
+	if cancelled := provider.CancelV3(context.Background(), subject, admission.Request); cancelled.Outcome != wire.CancelOutcomeCancelled {
 		t.Fatalf("cancel: %+v", cancelled)
 	}
 	for cursor, ended := int64(0), false; !ended; {

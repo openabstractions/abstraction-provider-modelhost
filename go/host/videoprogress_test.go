@@ -115,7 +115,7 @@ func TestVideoObserveReportsGenerationProgress(t *testing.T) {
 	f := newVideoFixture(t, "--fake-generate=4s")
 	h := f.host(t, newFakeLeases(), nil)
 	op := startVideo(t, h, videoRequest("job-1"))
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := testWaitEnd(t)
 	var seen []int64
 	for time.Now().Before(deadline) {
 		observed := h.VideoServer().Observe(context.Background(), testCaller, op)

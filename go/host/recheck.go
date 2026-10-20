@@ -15,11 +15,11 @@ import (
 // condition 5, research/fast-load/PROPOSAL.md). A record whose last full
 // hash is older than recheckAge is read in full again while nothing loads
 // and nobody has used the machine for userIdleFor. Media that changes with
-// no metadata change shows here; the file's next load is then refused.
+// no metadata change shows here; the file's next load is then refused. A
+// change with new metadata needs no re-hash: the next load hashes in full.
 const (
-	recheckAge   = 30 * 24 * time.Hour
-	recheckEvery = 10 * time.Minute
-	userIdleFor  = 10 * time.Minute
+	recheckAge  = 30 * 24 * time.Hour
+	userIdleFor = 10 * time.Minute
 )
 
 // recheckRecord is one placed record and the verifier that proves by it.
@@ -69,29 +69,74 @@ func (h *Host) quiet() bool {
 			return false
 		}
 	}
-	idle := h.userIdle
-	if idle == nil {
-		idle = userIdleTime
-	}
-	return idle() >= userIdleFor
+	return h.idleTime() >= userIdleFor
 }
 
-// recheckLoop runs recheckOnce every recheckEvery until ctx ends.
+// recheckLoop sleeps until a record's re-hash falls due, once in
+// recheckAge, and re-hashes the due records then while the host is quiet.
+// Nothing wakes it in between. A due record waits for the host to be quiet,
+// asked again once the person could have left the machine for userIdleFor.
 func (h *Host) recheckLoop(ctx context.Context) {
-	every := h.recheckEvery
-	if every <= 0 {
-		every = recheckEvery
-	}
-	t := time.NewTicker(every)
-	defer t.Stop()
+	attempted := map[string]time.Time{}
+	timer := time.NewTimer(h.nextRecheck(attempted))
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case <-timer.C:
+		}
+		if h.quiet() {
+			for _, due := range h.dueRecords(attempted) {
+				attempted[due.record] = due.proved
+			}
 			h.recheckOnce(ctx)
 		}
+		timer.Reset(h.nextRecheck(attempted))
 	}
+}
+
+// dueRecord is a record whose re-hash is due, and when it was proved.
+type dueRecord struct {
+	record string
+	proved time.Time
+}
+
+// dueRecords are the records whose last full hash is older than recheckAge,
+// less those a pass already took at the same proof: a record whose files
+// changed is left to the next load, and re-hashing it again proves nothing.
+func (h *Host) dueRecords(attempted map[string]time.Time) []dueRecord {
+	var out []dueRecord
+	for _, r := range h.recheckRecords() {
+		proved, ok := r.files.RecordProved(r.record)
+		if ok && time.Since(proved) >= recheckAge && !attempted[r.record].Equal(proved) {
+			out = append(out, dueRecord{r.record, proved})
+		}
+	}
+	return out
+}
+
+// nextRecheck is how long recheckLoop sleeps: until the earliest record
+// falls due, at most recheckAge, so a record placed meanwhile is seen. With
+// a record due now it is the time until the host could be quiet.
+func (h *Host) nextRecheck(attempted map[string]time.Time) time.Duration {
+	if len(h.dueRecords(attempted)) > 0 {
+		return max(userIdleFor-h.idleTime(), time.Second)
+	}
+	wait := recheckAge
+	for _, r := range h.recheckRecords() {
+		if proved, ok := r.files.RecordProved(r.record); ok && !attempted[r.record].Equal(proved) {
+			wait = min(wait, time.Until(proved.Add(recheckAge)))
+		}
+	}
+	return max(wait, time.Second)
+}
+
+func (h *Host) idleTime() time.Duration {
+	if h.userIdle != nil {
+		return h.userIdle()
+	}
+	return userIdleTime()
 }
 
 // recheckOnce re-hashes each due record while the host stays quiet. A

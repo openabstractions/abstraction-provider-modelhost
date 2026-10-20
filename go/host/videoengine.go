@@ -19,6 +19,8 @@ import (
 	"github.com/openabstractions/abstraction-facade/go/programfiles"
 	"github.com/openabstractions/abstraction-provider-kit/go/devicelost"
 	"github.com/openabstractions/abstraction-provider-kit/go/enginehttp"
+	"github.com/openabstractions/abstraction-provider-kit/go/enginelaunch"
+	"github.com/openabstractions/abstraction-provider-kit/go/sandbox"
 	"github.com/openabstractions/abstraction-provider-kit/go/sdcpp"
 	"github.com/openabstractions/abstraction-resource/go/gpufault"
 
@@ -36,6 +38,9 @@ type VideoEngine struct {
 	// Pin is the release Program belongs to; New reads PinnedVideoEngine
 	// for this platform when it is zero.
 	Pin EnginePin
+	// gpuFamilies reads this computer's graphics families for the pin's
+	// Targets; nil reads gpufamily.Machine. Only tests set it.
+	gpuFamilies func() ([]string, error)
 	// Record is the engine folder's metadata record (INF-F2).
 	Record string
 	// Set is the model set; New reads FastWan22TI2V5B when it is zero.
@@ -53,15 +58,30 @@ type VideoEngine struct {
 	Arguments []string
 	// Ready bounds a load; zero reads DefaultVideoReady.
 	Ready time.Duration
-	// Log is the absolute file the engine's output is kept in, under the
-	// provider's own retention (MODELHOST-V8).
-	Log string
+	// logger is this provider's own logger, which takes each engine line as
+	// a record (KIT-P2, MODELHOST-V8); New sets it.
+	logger *slog.Logger
 	// Temp is the engine's private temporary folder; empty reads
 	// engine-temp beside Record.
 	Temp string
 	// MemoryLimit, when not zero, is the job object's per-process memory
 	// limit in bytes (video addendum condition 11).
 	MemoryLimit uint64
+
+	// OA is OA's own sd-server build when modelhostd installed it: a launch
+	// runs it whenever its folder proves against its pin, on an inherited
+	// endpoint (http-inherited) in its launch set's AppContainer; otherwise
+	// the publisher's Program runs on loopback (ENGINE-E7, point D). Nil
+	// launches the publisher's build alone.
+	OA *VideoBuild
+	// Sandboxed runs OA's build where the kernel denies it the network
+	// (KIT-P7), as Engine.Sandboxed does for the chat engine; a launch the
+	// sandbox cannot hold runs without the deny, with its reason recorded.
+	// The publisher's loopback build is always sampled (videoSampled).
+	Sandboxed bool
+	// Sockets is the folder each launch directory of OA's build is made in;
+	// empty reads enginelaunch.SocketRoot.
+	Sockets string
 
 	// fixture are the stand-in engine's own flags; only tests set them.
 	fixture []string
@@ -76,6 +96,98 @@ type VideoEngine struct {
 	exited func(EngineExit)
 }
 
+// A VideoBuild is OA's own sd-server build as modelhostd installed it: the
+// stable-diffusion.cpp-oa-vulkan package (adopters/sdcpp), binding
+// http-inherited, kit sdcpp (provider kit KIT-PK2).
+type VideoBuild struct {
+	// Program is the absolute path of the installed sd-server.
+	Program string
+	// Pin is the package's build for this platform (PinnedOAVideoEngine).
+	Pin EnginePin
+	// Record is the installed folder's metadata record (INF-F2).
+	Record string
+}
+
+// videoBuild is the sd-server build one launch runs.
+type videoBuild struct {
+	program, record string
+	pin             EnginePin
+	// inherited is OA's build on its inherited endpoint; false is the
+	// publisher's on loopback.
+	inherited bool
+	// reason is the binding's recorded reason (KIT-PK1).
+	reason string
+}
+
+func (b videoBuild) tree() programfiles.Tree {
+	return programfiles.Tree{Name: "stable-diffusion.cpp " + b.pin.Release, Root: filepath.Dir(b.program),
+		Manifest: b.pin.manifest(), Record: b.record}
+}
+
+// binding is the build's binding kind by its wire word.
+func (b videoBuild) binding() string {
+	if b.inherited {
+		return "http-inherited"
+	}
+	return "loopback"
+}
+
+// configured reports a build that names no pinned program.
+func (b videoBuild) configured() error {
+	if b.program == "" {
+		return errors.New("no stable-diffusion.cpp engine is configured; declare one with --video-engine")
+	}
+	if !filepath.IsAbs(b.program) {
+		return fmt.Errorf("the engine path %s is not absolute", b.program)
+	}
+	if info, err := os.Stat(b.program); err != nil || info.IsDir() {
+		return fmt.Errorf("no engine at %s", b.program)
+	}
+	if b.pin.Release == "" {
+		return fmt.Errorf("no reviewed stable-diffusion.cpp release is pinned for %s/%s; this provider launches no other", runtime.GOOS, runtime.GOARCH)
+	}
+	if err := b.pin.valid(); err != nil {
+		return err
+	}
+	if !identity.SamePathName(filepath.Base(b.program), b.pin.Program) {
+		return fmt.Errorf("the engine %s is not %s of the pinned stable-diffusion.cpp %s", b.program, b.pin.Program, b.pin.Release)
+	}
+	if !filepath.IsAbs(b.record) {
+		return errors.New("the engine has no absolute metadata record")
+	}
+	return nil
+}
+
+// publisher is the publisher's build on loopback.
+func (e VideoEngine) publisher() videoBuild {
+	return videoBuild{program: e.Program, pin: e.Pin, record: e.Record, reason: packageReason(videoPackage)}
+}
+
+// build is the sd-server a launch runs: OA's build when it is installed and
+// its folder proves against its pin on this computer, and otherwise the
+// publisher's, with why OA's was not taken (ENGINE-E7, point D: before OA's
+// asset is published, refusing the video kind would remove video
+// everywhere).
+func (e VideoEngine) build(ctx context.Context) (videoBuild, error) {
+	if e.OA == nil {
+		return e.publisher(), errors.New("OA's sd-server build is not installed")
+	}
+	b := videoBuild{program: e.OA.Program, pin: e.OA.Pin, record: e.OA.Record, inherited: true, reason: packageReason(oaVideoPackage)}
+	if err := b.configured(); err != nil {
+		return e.publisher(), err
+	}
+	if err := b.pin.fits("stable-diffusion.cpp "+b.pin.Release, e.gpuFamilies); err != nil {
+		return e.publisher(), err
+	}
+	if e.Files == nil {
+		return e.publisher(), errors.New("the engine has no verifier")
+	}
+	if err := e.Files.Check(ctx, b.tree()); err != nil {
+		return e.publisher(), fmt.Errorf("OA's sd-server folder %s is not the pinned %s: %w", filepath.Dir(b.program), b.pin.Release, err)
+	}
+	return b, nil
+}
+
 // memoryLimit is the configured limit, raised to the set's need (a set's
 // measured peak above the default would end every run).
 func (e VideoEngine) memoryLimit() uint64 {
@@ -85,42 +197,19 @@ func (e VideoEngine) memoryLimit() uint64 {
 	return e.MemoryLimit
 }
 
-// configured reports a video engine configuration that names no pinned
-// program or model folder.
+// configured reports a video engine configuration without its model set,
+// places record or verifier; each build checks its own program.
 func (e VideoEngine) configured() error {
-	if e.Program == "" {
-		return errors.New("no stable-diffusion.cpp engine is configured; declare one with --video-engine")
-	}
-	if !filepath.IsAbs(e.Program) {
-		return fmt.Errorf("the engine path %s is not absolute", e.Program)
-	}
-	if info, err := os.Stat(e.Program); err != nil || info.IsDir() {
-		return fmt.Errorf("no engine at %s", e.Program)
-	}
-	if e.Pin.Release == "" {
-		return fmt.Errorf("no reviewed stable-diffusion.cpp release is pinned for %s/%s; this provider launches no other", runtime.GOOS, runtime.GOARCH)
-	}
-	if err := e.Pin.valid(); err != nil {
-		return err
-	}
-	if !identity.SamePathName(filepath.Base(e.Program), e.Pin.Program) {
-		return fmt.Errorf("the engine %s is not %s of the pinned stable-diffusion.cpp %s", e.Program, e.Pin.Program, e.Pin.Release)
-	}
 	if err := e.Set.valid(); err != nil {
 		return err
 	}
 	if !filepath.IsAbs(e.Places) || !filepath.IsAbs(e.ModelRecord) {
 		return errors.New("the video model places and their record must be absolute paths")
 	}
-	if e.Files == nil || !filepath.IsAbs(e.Record) {
-		return errors.New("the engine has no verifier or no absolute metadata record")
+	if e.Files == nil {
+		return errors.New("the engine has no verifier")
 	}
 	return nil
-}
-
-func (e VideoEngine) engineTree() programfiles.Tree {
-	return programfiles.Tree{Name: "stable-diffusion.cpp " + e.Pin.Release, Root: filepath.Dir(e.Program),
-		Manifest: e.Pin.manifest(), Record: e.Record}
 }
 
 // placed is each pinned model file where the places record says it lies,
@@ -138,14 +227,25 @@ func (e VideoEngine) placed() ([]programfiles.Placed, map[string]string, error) 
 }
 
 // present proves the engine folder and the placed model files and releases
-// them at once; it is the only check before a lease is asked for.
+// them at once; it is the only check before a lease is asked for. OA's
+// build was proved by build; the publisher's is proved here.
 func (e VideoEngine) present(ctx context.Context) error {
 	if err := e.configured(); err != nil {
 		return err
 	}
-	if err := e.Files.Check(ctx, e.engineTree()); err != nil {
-		return fmt.Errorf("the engine folder %s is not the pinned stable-diffusion.cpp %s (%w); stage %s with modelhostd engine install --kind sdcpp",
-			filepath.Dir(e.Program), e.Pin.Release, err, e.Pin.Archive)
+	//unchecked: why OA's build was not taken is recorded at the start; the publisher's is proved here
+	b, _ := e.build(ctx)
+	if !b.inherited {
+		if err := b.configured(); err != nil {
+			return err
+		}
+		if err := b.pin.fits("stable-diffusion.cpp "+b.pin.Release, e.gpuFamilies); err != nil {
+			return err
+		}
+		if err := e.Files.Check(ctx, b.tree()); err != nil {
+			return fmt.Errorf("the engine folder %s is not the pinned stable-diffusion.cpp %s (%w); stage %s with modelhostd engine install --kind sdcpp",
+				filepath.Dir(b.program), b.pin.Release, err, b.pin.Archive)
+		}
 	}
 	files, _, err := e.placed()
 	if err != nil {
@@ -166,8 +266,7 @@ func (e VideoEngine) present(ctx context.Context) error {
 func CheckVideoEngine(ctx context.Context, program, record string) error {
 	//unchecked: a platform with no pin leaves pin zero, which configured refuses by name
 	pin, _ := PinnedVideoEngine(runtime.GOOS, runtime.GOARCH)
-	e := VideoEngine{Program: program, Pin: pin, Record: record, Files: programfiles.NewVerifier(programfiles.Options{})}
-	if e.Program == "" || !filepath.IsAbs(e.Program) {
+	if program == "" || !filepath.IsAbs(program) {
 		return errors.New("the engine path must be absolute")
 	}
 	if pin.Release == "" {
@@ -176,7 +275,8 @@ func CheckVideoEngine(ctx context.Context, program, record string) error {
 	if !identity.SamePathName(filepath.Base(program), pin.Program) {
 		return fmt.Errorf("the engine %s is not %s of the pinned stable-diffusion.cpp %s", program, pin.Program, pin.Release)
 	}
-	return e.Files.Check(ctx, e.engineTree())
+	b := videoBuild{program: program, pin: pin, record: record}
+	return programfiles.NewVerifier(programfiles.Options{}).Check(ctx, b.tree())
 }
 
 // CheckVideoModels proves set's files where places says they lie, as a
@@ -190,11 +290,12 @@ func CheckVideoModels(ctx context.Context, files *programfiles.Verifier, set Vid
 	return files.CheckPlaced(ctx, set.Name, placed, record)
 }
 
-// arguments is the checked sd-server command line for port, passing each
-// model file at the path where maps its name to: the one start holds. Every
+// arguments is the checked sd-server command line for the publisher's build
+// on port, or OA's on endpoint, passing each model file at the path where
+// maps its name to: the one start holds. Every
 // argument the sd.cpp GPU dispatch row requires is added to the configured
 // ones (resource RES-G5, MODELHOST-G1); the set's switches are OR-ed in.
-func (e VideoEngine) arguments(port int, where map[string]string) ([]string, error) {
+func (e VideoEngine) arguments(port int, endpoint string, where map[string]string) ([]string, error) {
 	configured := e.Arguments
 	if row, ok := gpufault.DispatchFor(gpufault.EngineSDCpp); ok {
 		configured = row.WithArgs(configured)
@@ -210,7 +311,7 @@ func (e VideoEngine) arguments(port int, where map[string]string) ([]string, err
 	if a, err = withSwitches(a, set); err != nil {
 		return nil, err
 	}
-	a.ListenPort = port
+	a.ListenPort, a.Endpoint = port, endpoint
 	fields := map[string]*string{RoleDiffusionModel: &a.DiffusionModel, RoleT5XXL: &a.T5XXL, RoleTAE: &a.TAE,
 		RoleLLM: &a.LLM, RoleVAE: &a.VAE, RoleAudioVAE: &a.AudioVAE, RoleUpscaler: &a.HiresUpscalersDir}
 	for _, f := range e.Set.Files {
@@ -222,9 +323,17 @@ func (e VideoEngine) arguments(port int, where map[string]string) ([]string, err
 			return nil, fmt.Errorf("no place is recorded for %s", f.Name)
 		}
 		*path = where[f.Name]
-		if f.Role == RoleUpscaler {
-			// sd-server resolves the request's upscaler name inside this
-			// folder, where the held file lies.
+		switch {
+		case f.Role == RoleUpscaler && endpoint != "":
+			// OA's build takes the held file by the name requests use and
+			// lists no folder (ruling 2026-11-28, amendment "the upscaler
+			// folder").
+			*path = ""
+			a.HiresUpscalerFile = where[f.Name]
+			a.HiresUpscalerName = strings.TrimSuffix(f.Name, filepath.Ext(f.Name))
+		case f.Role == RoleUpscaler:
+			// The publisher's sd-server resolves the request's upscaler name
+			// inside this folder, where the held file lies.
 			*path = filepath.Dir(where[f.Name])
 		}
 	}
@@ -269,12 +378,22 @@ func checkVideoEnvironment(env []string) error {
 	return nil
 }
 
-// start runs sd-server on port with the pinned files, the engine folder
-// and the placed model files proved and held until the engine's exit is confirmed (MODELHOST-V1, V2), from
-// the clean environment (V4), its output kept in Log (V8).
-func (e VideoEngine) start(port int) (*Process, error) {
+// start runs build b with the pinned files, the engine folder and the
+// placed model files proved and held until the engine's exit is confirmed
+// (MODELHOST-V1, V2), from the clean environment (V4), each line of its
+// output a record of this provider (V8). The publisher's build listens on
+// loopback port; OA's serves the inherited endpoint of a fresh launch
+// directory (port zero), in its launch set's AppContainer when the provider
+// is sandboxed (ENGINE-E7, point D).
+func (e VideoEngine) start(b videoBuild, port int, why error) (*Process, error) {
 	if err := e.configured(); err != nil {
 		return nil, refuse(NoEngine, "%v", err)
+	}
+	if err := b.configured(); err != nil {
+		return nil, refuse(NoEngine, "%v", err)
+	}
+	if err := b.pin.fits("stable-diffusion.cpp "+b.pin.Release, e.gpuFamilies); err != nil {
+		return nil, err
 	}
 	placed, _, err := e.placed()
 	if err != nil {
@@ -300,7 +419,7 @@ func (e VideoEngine) start(port int) (*Process, error) {
 			e.report(diagnostic)
 		}
 	}
-	engineHold, err := e.Files.Launch(context.Background(), e.engineTree())
+	engineHold, err := e.Files.Launch(context.Background(), b.tree())
 	if err != nil {
 		return nil, refuse(NoEngine, "the engine folder: %v", err)
 	}
@@ -315,9 +434,8 @@ func (e VideoEngine) start(port int) (*Process, error) {
 		}
 		return nil, refuse(NoEngine, "the %s files: %v", e.Set.Name, err)
 	}
-	release := func() error {
-		return errors.Join(engineHold.Release(), modelHold.Release())
-	}
+	// cleanup is everything this launch holds; each step adds to it.
+	cleanup := func() error { return errors.Join(engineHold.Release(), modelHold.Release()) }
 	// sd-server opens each model file by the final path of the handle held
 	// for it, every folder on which is held and no reparse point: no
 	// junction retargeted after the proof can send it to other bytes.
@@ -325,75 +443,91 @@ func (e VideoEngine) start(port int) (*Process, error) {
 	for i, final := range modelHold.Paths() {
 		where[e.Set.Files[i].Name] = final
 	}
-	args, err := e.arguments(port, where)
+	launch := videoLaunch{port: port, base: "http://127.0.0.1:" + strconv.Itoa(port), sampled: videoSampled}
+	if b.inherited {
+		launch, err = e.inheritedLaunch(b, where)
+		if err != nil {
+			//unchecked: the refusal is the error returned; a failed close leaves only read-shared handles
+			cleanup()
+			return nil, err
+		}
+		held := cleanup
+		cleanup = func() error { return errors.Join(launch.release(), held()) }
+	}
+	args, err := e.arguments(launch.port, launch.argument, where)
 	if err != nil {
-		release()
+		//unchecked: the refusal is the error returned
+		cleanup()
 		return nil, refuse(Unavailable, "%v", err)
 	}
-	var output io.Writer
-	var log *engineLog
-	if e.Log != "" {
-		log, err = openEngineLog(e.Log, engineLogBytes)
-		if err != nil {
-			release()
-			return nil, refuse(Unavailable, "the engine log: %v", err)
-		}
-		output = log
-	}
-	if e.beforeLaunch != nil {
+	// Each line the engine writes is one record of this provider, the line
+	// under output.private (KIT-P2, MODELHOST-V8).
+	log := newEngineLog(e.logger, b.program)
+	if e.beforeLaunch != nil && !b.inherited {
 		e.beforeLaunch(port)
 	}
 	// The progress tap and the device-lost writer each read every engine
-	// line; the device-lost writer sits behind the tap and forwards to the
-	// log (MODELHOST-G1).
-	lostOutput, lost := engineOutput(output, devicelost.SDServer, e.deviceLost)
+	// line (MODELHOST-G1).
+	lostOutput, lost := engineOutput(nil, devicelost.SDServer, e.deviceLost)
 	tap := &progressTap{next: lostOutput}
-	base := "http://127.0.0.1:" + strconv.Itoa(port)
 	var started *Process
-	// The client binds each loopback connection to this engine's process
-	// tree. Its constructor validates the base before anything is spawned.
-	client, err := enginehttp.NewClientWithVerifier(base, func(server identity.Process) (bool, error) {
-		if started == nil {
-			return false, enginehttp.ErrEnginePeer
+	var client *http.Client
+	if !b.inherited {
+		// The client binds each loopback connection to this engine's process
+		// tree. Its constructor validates the base before anything is spawned.
+		client, err = enginehttp.NewClientWithVerifier(launch.base, func(server identity.Process) (bool, error) {
+			if started == nil {
+				return false, enginehttp.ErrEnginePeer
+			}
+			return started.verify(server)
+		})
+		if err != nil {
+			cleanupErr := cleanup()
+			return nil, refuse(Unavailable, "the engine client: %v", errors.Join(err, cleanupErr))
 		}
-		return started.verify(server)
-	})
-	if err != nil {
-		cleanupErr := release()
-		if log != nil {
-			cleanupErr = errors.Join(cleanupErr, log.Close())
-		}
-		return nil, refuse(Unavailable, "the engine client: %v", errors.Join(err, cleanupErr))
 	}
-	p, err := startOwnedProcess(ownedSpec{Program: e.Program, Args: append(args, e.fixture...), Env: env, Output: tap,
-		MemoryLimit: e.memoryLimit(), Engine: "sd-server", Model: e.Set.Name, Exited: e.exited})
+	e.logTransport(b, launch.sampled, why)
+	if launch.env != "" {
+		env = withTemp(env, launch.env)
+	}
+	// OA's build names its launcher by the handle the endpoint hands it
+	// (KIT-PK4).
+	env = append(env, launch.environment...)
+	p, err := startOwnedProcess(ownedSpec{Program: b.program, Args: append(args, e.fixture...), Env: env, Output: tap, Log: log,
+		MemoryLimit: e.memoryLimit(), Inherit: launch.inherit, Container: launch.container, DenyNetwork: b.inherited && launch.sampled == "",
+		Engine: "sd-server", Model: e.Set.Name, Exited: e.exited})
+	// Only the engine's job holds the listener from here (ruling 47's
+	// addendum, point 1).
+	handedErr := launch.handed()
 	if err != nil {
-		release()
-		if log != nil {
-			//unchecked: the start failure is the error returned
-			log.Close()
+		//unchecked: the start failure is the error returned
+		cleanup()
+		if launch.container != "" {
+			return nil, refuse(EngineSandbox, "the engine's start in its sandbox: %v", err)
 		}
 		return nil, err
 	}
 	started = p
-	e.logTransport(output)
-	if modelHold.Hashed() < len(placed) {
-		startWarming(warmOrder(e.Set, where), p.exited, output)
+	if err := e.finishHandoff(p, handedErr, cleanup); err != nil {
+		return p, err
 	}
-	cleaned := make(chan struct{})
-	p.cleaned = cleaned
-	go func() {
-		<-p.exited
-		defer close(cleaned)
-		cleanupErr := release()
-		if log != nil {
-			cleanupErr = errors.Join(cleanupErr, log.Close())
+	if b.inherited {
+		if client, err = enginehttp.NewInheritedClient(launch.dir.Socket, p.contains); err != nil {
+			return p, refuse(Unavailable, "the engine client: %v", err)
 		}
-		p.cleanupErr = cleanupErr
-		p.reportCleanup(cleanupErr, e.report)
-	}()
-	p.base = base
-	p.port = port
+		p.endpoint = launch.dir
+		if e.Set.Preset.OutputFormat == sdcpp.FormatWebM {
+			p.videoFormat = oaVideoFormat
+			recordEngine(e.logger, "video format", slog.String("engine", "sd-server"), slog.String("pin", b.pin.Release),
+				slog.String("preset", sdcpp.FormatWebM), slog.String("served", oaVideoFormat), slog.String("reason", oaVideoFormatReason))
+		}
+	}
+	if modelHold.Hashed() < len(placed) {
+		startWarming(warmOrder(e.Set, where), p.exited, e.logger)
+	}
+	p.base = launch.base
+	p.port = launch.port
+	p.sampled = launch.sampled
 	p.probe = videoReady(p.base)
 	p.progress = tap
 	p.client = client
@@ -401,12 +535,166 @@ func (e VideoEngine) start(port int) (*Process, error) {
 	return p, nil
 }
 
-func (e *VideoEngine) logTransport(output io.Writer) {
-	const reason = "IPC not implemented in this adopter"
-	slog.Info("engine transport", "engine", "sd-server", "pin", e.Pin.Release, "transport", "tcp-loopback", "reason", reason)
-	if output != nil {
-		//unchecked: informational diagnostics do not alter the admitted launch
-		fmt.Fprintf(output, "INFO engine=sd-server pin=%q transport=tcp-loopback reason=%q\n", e.Pin.Release, reason)
+// finishHandoff leaves ownership with the started occurrence through exit,
+// including when closing the launcher's copy of the endpoint failed.
+func (e VideoEngine) finishHandoff(p *Process, handedErr error, cleanup func() error) error {
+	cleaned := make(chan struct{})
+	p.cleaned = cleaned
+	go func() {
+		<-p.exited
+		defer close(cleaned)
+		p.cleanupErr = cleanup()
+		p.reportCleanup(p.cleanupErr, e.report)
+	}()
+	if handedErr != nil {
+		return refuse(Unavailable, "closing the launcher's copy of the endpoint: %v", handedErr)
+	}
+	return nil
+}
+
+// videoLaunch is how one launch is reached: the publisher's loopback port,
+// or OA's inherited endpoint in its launch directory, with the sandbox it
+// runs in.
+type videoLaunch struct {
+	port int
+	base string
+	// argument is OA's build's --listen-ip, oa-endpoint:<N>.
+	argument string
+	// environment names the launcher handle the endpoint hands over.
+	environment []string
+	dir         *enginelaunch.SocketDir
+	endpoint    *enginelaunch.InheritedEndpoint
+	inherit     []uintptr
+	contained   *sandbox.Launch
+	container   string
+	// env is the engine's temporary folder when it runs contained: its
+	// launch folder.
+	env     string
+	sampled string
+}
+
+// handed closes the launcher's copy of the endpoint, as soon as the engine's
+// start returns (ruling 47's addendum, point 1).
+func (l videoLaunch) handed() error {
+	if l.endpoint == nil {
+		return nil
+	}
+	return l.endpoint.Handed()
+}
+
+// release closes the endpoint, removes the launch directory and ends the
+// sandbox's hold, once the engine's exit is confirmed (KIT-S3).
+func (l videoLaunch) release() error {
+	var err error
+	if l.endpoint != nil {
+		err = l.endpoint.Close()
+	}
+	if l.dir != nil {
+		err = errors.Join(err, l.dir.Remove())
+	}
+	if l.contained != nil {
+		l.contained.Close()
+	}
+	return err
+}
+
+// containedReads is what OA's build's sandbox grants read on: each model
+// file the command line names, by the final path in where, the upscaler
+// included, and no folder (ruling 2026-11-28, amendment "the upscaler
+// folder"): OA's build takes the upscaler by file and lists no folder.
+func containedReads(set VideoModelSet, where map[string]string) []string {
+	reads := make([]string, 0, len(set.Files))
+	for _, f := range set.Files {
+		reads = append(reads, where[f.Name])
+	}
+	return reads
+}
+
+// inheritedLaunch prepares OA's build's launch: its sandbox, with read on
+// each model file the command line names (containedReads), its launch directory, admitting that sandbox alone, and the
+// inherited endpoint there (KIT-PK4). A launch the sandbox cannot hold runs
+// without the deny, with the reason recorded and its sockets sampled
+// (KIT-P7).
+func (e VideoEngine) inheritedLaunch(b videoBuild, where map[string]string) (videoLaunch, error) {
+	l := videoLaunch{base: "http://" + enginehttp.UnixHost}
+	parent := e.Sockets
+	if parent == "" {
+		var err error
+		if parent, err = enginelaunch.SocketRoot(); err != nil {
+			return videoLaunch{}, refuse(Unavailable, "%v", err)
+		}
+	} else if !filepath.IsAbs(parent) {
+		return videoLaunch{}, refuse(Unavailable, "the engine socket folder %s is not absolute", parent)
+	}
+	var containErr error
+	if e.Sandboxed {
+		l.contained, containErr = e.containVideo(b, containedReads(e.Set, where))
+	}
+	switch {
+	case l.contained != nil:
+		l.container = l.contained.SID
+	case !e.Sandboxed:
+		l.sampled = "this provider was started without the engine sandbox"
+	case containErr != nil:
+		l.sampled = "the engine sandbox could not hold this launch: " + containErr.Error()
+	case !denyByStart():
+		l.sampled = "this platform has no engine sandbox"
+	}
+	var err error
+	if l.container != "" {
+		l.dir, err = newSocketDirAdmitting(parent, l.container)
+	} else {
+		l.dir, err = newSocketDir(parent)
+	}
+	if err != nil {
+		l.release()
+		if errors.Is(err, enginelaunch.ErrSocketTransport) {
+			return videoLaunch{}, refuse(EngineUnreachable, "the engine endpoint: %v", err)
+		}
+		return videoLaunch{}, refuse(Unavailable, "the engine endpoint: %v", err)
+	}
+	if l.container != "" {
+		// A contained engine's temporary folder is its launch folder, which
+		// admits this container alone and goes with the launch.
+		l.env = l.dir.Dir
+	}
+	if l.endpoint, err = enginelaunch.NewInheritedEndpoint(l.dir); err != nil {
+		return videoLaunch{}, refuse(EngineUnreachable, "%v", errors.Join(err, l.release()))
+	}
+	l.argument, l.inherit, l.environment = l.endpoint.Argument(), l.endpoint.Inherit(), l.endpoint.Environment()
+	return l, nil
+}
+
+// oaVideoFormat is what OA's build writes for a WebM preset, and
+// oaVideoFormatReason why: libwebp and libwebm are foreign modules compiled
+// into a program OA signs and wait for the owner's word (ruling 2026-11-28,
+// amendment "the contained engine's launcher", D's WebM). video@1 admits
+// video/avi; an LTX set's sound rides in the AVI as the engine writes it.
+const (
+	oaVideoFormat       = sdcpp.FormatAVI
+	oaVideoFormatReason = "OA's sd-server has no WebM writer until libwebp and libwebm have the owner's word"
+)
+
+// videoSampled is why the publisher's sd-server runs without the kernel's
+// network deny: it serves loopback TCP, which an AppContainer's loopback
+// isolation drops for the provider's own connect. OA's build serves an
+// inherited endpoint and runs contained (ENGINE-E7, point D). Its sockets
+// are sampled while it runs (KIT-P7).
+const videoSampled = "the publisher's sd-server serves loopback TCP, which an AppContainer drops for the provider's connect; OA's build serves an inherited endpoint"
+
+// logTransport records the build a launch runs, its binding and that
+// binding's reason, why OA's build was not taken, and the network deny.
+func (e *VideoEngine) logTransport(b videoBuild, sampled string, why error) {
+	transport := []slog.Attr{slog.String("engine", "sd-server"), slog.String("pin", b.pin.Release),
+		slog.String("binding", b.binding()), slog.String("reason", b.reason)}
+	if !b.inherited && why != nil {
+		transport = append(transport, slog.String("oa_build", why.Error()))
+	}
+	recordEngine(e.logger, "engine transport", transport...)
+	if sampled != "" {
+		recordEngine(e.logger, "engine network", slog.String("engine", "sd-server"), slog.String("deny", "sampled"), slog.String("reason", sampled))
+	} else {
+		recordEngine(e.logger, "engine network", slog.String("engine", "sd-server"), slog.String("deny", "kernel"))
 	}
 }
 
@@ -423,6 +711,9 @@ func videoReady(base string) func(context.Context, *http.Client) (bool, error) {
 			return false, nil
 		}
 		response, err := client.Do(request)
+		if errors.Is(err, enginehttp.ErrEnginePeer) {
+			return false, fmt.Errorf("%w: %v", errEnginePeer, err)
+		}
 		if err != nil {
 			return false, unreachable(err)
 		}

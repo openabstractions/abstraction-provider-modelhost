@@ -119,7 +119,7 @@ func answerCue(t *testing.T, ignoresMessage bool) {
 	client := engineClient(h, nil, budgetEngine(t, seen, ignoresMessage))
 	engine := router.OpenAICompatible("modelhost", "http://engine", "/v1", []string{"fixture"})
 	engine.Profiles = []string{router.ProfileChat}
-	p, err := inference.New(inference.Config{ChatLogicalOwner: "modelhost", Router: router.New(engine), HTTP: client, Idle: time.Hour,
+	p, err := newEngineProvider(inference.Config{ChatLogicalOwner: "modelhost", Router: router.New(engine), HTTP: client, Idle: time.Hour,
 		Decide: func(context.Context, inference.Subject, string, string) (string, error) { return "permitted", nil },
 		Apply: func(context.Context, inference.Subject, string, string, string) (map[string]string, string) {
 			return nil, "applied"

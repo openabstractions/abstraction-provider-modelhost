@@ -107,7 +107,7 @@ func (b prefillReadAck) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func TestPrefillProgressActualProviderKeepsActiveWorkAndStillStalls(t *testing.T) {
+func TestPrefillProgressActualProviderKeepsActiveWorkUntilTransportEnds(t *testing.T) {
 	var clockMu sync.Mutex
 	now := time.Unix(1000, 0)
 	clock := func() time.Time { clockMu.Lock(); defer clockMu.Unlock(); return now }
@@ -148,6 +148,12 @@ func TestPrefillProgressActualProviderKeepsActiveWorkAndStillStalls(t *testing.T
 	engine := router.OpenAICompatible("modelhost", "http://engine", "/v1", []string{"fixture"})
 	engine.Profiles = []string{router.ProfileChat}
 	p, err := inference.New(inference.Config{ChatLogicalOwner: "modelhost", Router: router.New(engine), HTTP: client, Now: clock, Idle: time.Hour,
+		LocalHTTP: func(_ context.Context, selected *router.Host) (*http.Client, error) {
+			if selected != engine {
+				return nil, fmt.Errorf("unexpected local host %q", selected.Name)
+			}
+			return client, nil
+		},
 		Decide: func(context.Context, inference.Subject, string, string) (string, error) { return "permitted", nil },
 		Apply: func(context.Context, inference.Subject, string, string, string) (map[string]string, string) {
 			return nil, "applied"
@@ -194,15 +200,7 @@ func TestPrefillProgressActualProviderKeepsActiveWorkAndStillStalls(t *testing.T
 			t.Fatal("no trusted callback")
 		}
 	}
-	// Let the real watchdog tick while the fake clock is already beyond the
-	// original 180-second deadline. Genuine parsed progress must keep it live.
-	select {
-	case <-active.Done():
-		t.Fatal("active prefill expired after more than 180 total seconds")
-	case <-time.After(250 * time.Millisecond):
-	}
-	// A wholly malformed SSE JSON line correctly terminates the codec itself;
-	// malformed counters within valid JSON must instead grant no liveness.
+	// Malformed counters within valid JSON cannot contribute prefill evidence.
 	negative := invalidPrefillEvents()
 	negative = negative[:len(negative)-1]
 	for _, event := range negative {
@@ -210,9 +208,15 @@ func TestPrefillProgressActualProviderKeepsActiveWorkAndStillStalls(t *testing.T
 		write(event)
 	}
 	if len(accepted) != 0 {
-		t.Fatal("negative corpus reached liveness callback")
+		t.Fatal("negative corpus reached the prefill callback")
 	}
 	advance((180 - time.Duration(len(negative))) * time.Second)
+	if page := p.ObserveV3(t.Context(), subject, start.Request, 0, 256, 65536, 0); page.AtEnd {
+		t.Fatal("elapsed time ended a live engine stream")
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
 	deadline := time.Now().Add(3 * time.Second)
 	cursor := int64(0)
 	ended := false
@@ -224,7 +228,7 @@ func TestPrefillProgressActualProviderKeepsActiveWorkAndStillStalls(t *testing.T
 				t.Fatal("prefill fabricated a public progress phase")
 			}
 			if event.End != nil {
-				if event.End.Outcome != wire.ChatResultOutcomeFailed || event.End.Cause != "stalled" {
+				if event.End.Outcome != wire.ChatResultOutcomeFailed || event.End.Cause != "upstream:stream" {
 					t.Fatalf("wrong terminal: %+v", event.End)
 				}
 				ended = true
@@ -232,10 +236,10 @@ func TestPrefillProgressActualProviderKeepsActiveWorkAndStillStalls(t *testing.T
 		}
 	}
 	if !ended {
-		t.Fatal("180 seconds after last actual advance did not stall")
+		t.Fatal("engine stream close did not finish its operation")
 	}
 	if inference.ReportExecutionPrefill(active, 3000, 10000) || inference.ReportExecutionPrefill(context.Background(), 1, 2) {
-		t.Fatal("late/foreign context renewed operation")
+		t.Fatal("late/foreign context supplied prefill evidence")
 	}
 	select {
 	case <-joined:

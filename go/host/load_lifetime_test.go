@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	logging "github.com/openabstractions/abstraction-logging/go"
+	logwire "github.com/openabstractions/abstraction-logging/go/abstraction/logging"
 	res "github.com/openabstractions/abstraction-resource/go/client"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -20,18 +20,15 @@ func TestSharedLoadOutlivesItsWaiter(t *testing.T) {
 	for _, cancelOnly := range []bool{false, true} {
 		t.Run(map[bool]string{false: "deadline", true: "cancel"}[cancelOnly], func(t *testing.T) {
 			leases := newFakeLeases()
-			h := composed(t, leases, func(o *Options) {
-				o.Engine.fixture = []string{"--fake-load", "600ms"}
-				o.Engine.Ready = 2 * time.Second
-			})
-			timeout := 100 * time.Millisecond
-			if cancelOnly {
-				timeout = 5 * time.Second
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			h := composed(t, leases, func(o *Options) { o.Engine.fixture = []string{"--fake-load", "600ms"} })
+			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			if cancelOnly {
-				go func() { time.Sleep(100 * time.Millisecond); cancel() }()
+				// The waiter leaves once its load is registered.
+				go func() { awaitLoad(t, h, "tiny:1b"); cancel() }()
+			} else {
+				ctx, cancel = context.WithTimeout(ctx, 100*time.Millisecond) // product wait: the waiter's deadline ends before the 600 ms load
+				defer cancel()
 			}
 			_, err := h.Ensure(ctx, "tiny:1b")
 			if WordOf(err) != "engine:loading" {
@@ -48,12 +45,30 @@ func TestSharedLoadOutlivesItsWaiter(t *testing.T) {
 	}
 }
 
+// awaitLoad waits until a load of name is registered with h. It may run on
+// its own goroutine, so it reports a missed load without stopping the test.
+func awaitLoad(t *testing.T, h *Host, name string) {
+	end := testWaitEnd(t)
+	for {
+		h.loadMu.Lock()
+		registered := h.loads[name][0] != nil
+		h.loadMu.Unlock()
+		if registered {
+			return
+		}
+		if time.Now().After(end) {
+			t.Error("the load was never registered")
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestSharedLoadProgressWaiterCancelAndLateJoin(t *testing.T) {
 	requireEnginePeer(t)
 	leases := newFakeLeases()
 	h := composed(t, leases, func(o *Options) {
 		o.Engine.fixture = []string{"--fake-load", "800ms", "--fake-load-phases"}
-		o.Engine.Ready = 2 * time.Second
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -193,10 +208,10 @@ func TestSharedLoadRetriesARejectedLeaseWithoutCooldown(t *testing.T) {
 
 type loadRecords struct {
 	mu      sync.Mutex
-	records []logging.Record
+	records []logwire.Record
 }
 
-func (s *loadRecords) Write(r logging.Record) error {
+func (s *loadRecords) Write(r logwire.Record) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.records = append(s.records, r)
@@ -249,9 +264,15 @@ func TestSharedLoadReportsStructuredStartAndOutcome(t *testing.T) {
 	}
 }
 
-func TestSharedLoadRetainsBoundedEngineOutputAndPhases(t *testing.T) {
+// Each line of the engine is one INFO record of this provider with the line
+// under output.private alone, beside the provider's own launch and readiness
+// records; no engine log file is written and the launch key is in no record
+// (KIT-P2, MODELHOST-L8).
+func TestSharedLoadRecordsEngineOutputAndPhases(t *testing.T) {
 	requireEnginePeer(t)
-	h := composed(t, newFakeLeases(), func(o *Options) { o.Engine.fixture = []string{"--fake-load", "100ms", "--fake-output", "load probe"} })
+	h, records := composedRecording(t, newFakeLeases(), func(o *Options) {
+		o.Engine.fixture = []string{"--fake-load", "100ms", "--fake-output", "load probe"}
+	})
 	if _, err := h.Ensure(context.Background(), "tiny:1b"); err != nil {
 		t.Fatal(err)
 	}
@@ -260,24 +281,31 @@ func TestSharedLoadRetainsBoundedEngineOutputAndPhases(t *testing.T) {
 		t.Fatal("no launch key")
 	}
 	h.Unload("tiny:1b", "test")
-	logs, err := filepath.Glob(filepath.Join(filepath.Dir(h.options.Engine.Record), "logs", "llama-*.log"))
-	if err != nil || len(logs) != 1 {
-		t.Fatalf("logs %v %v", logs, err)
-	}
-	body, err := os.ReadFile(logs[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, word := range []string{"phase=launch", "prepare_ms=", "release=", "args=", "phase=readiness", "elapsed_ms=", "stdout: load probe", "stderr: load probe"} {
-		if !strings.Contains(string(body), word) {
-			t.Errorf("log lacks %q: %s", word, body)
+	for _, stream := range []string{"stdout", "stderr"} {
+		r := records.await(t, func(r logwire.Record) bool {
+			return r.Msg == "engine output" && r.Attrs["output.private"] == stream+": load probe"
+		})
+		if r.Level != logwire.LevelInfo || r.Attrs["output.stream"] != stream || r.Attrs["output.program"] != h.options.Engine.Program ||
+			r.Attrs["output.pid"] == "" || len(r.Attrs["output.launch"]) != 16 {
+			t.Fatalf("engine record %+v", r)
 		}
 	}
-	if strings.Contains(string(body), key) {
-		t.Fatal("engine log disclosed launch key")
+	launch := records.await(t, func(r logwire.Record) bool { return r.Msg == "engine launch" })
+	for _, key := range []string{"prepare_ms", "release", "model", "args.private"} {
+		if launch.Attrs[key] == "" {
+			t.Fatalf("launch record lacks %s: %+v", key, launch)
+		}
 	}
-	if len(body) > engineLogBytes {
-		t.Fatal("engine log exceeds existing bound")
+	records.await(t, func(r logwire.Record) bool { return r.Msg == "engine readiness" && r.Attrs["elapsed_ms"] != "" })
+	records.privateOnly(t, "load probe")
+	for _, r := range records.snapshot() {
+		body, _ := json.Marshal(r)
+		if strings.Contains(string(body), key) {
+			t.Fatalf("a record disclosed the launch key: %s", body)
+		}
+	}
+	if logs, _ := filepath.Glob(filepath.Join(filepath.Dir(h.options.Engine.Record), "logs", "*")); len(logs) != 0 {
+		t.Fatalf("engine log files %v", logs)
 	}
 }
 
@@ -286,7 +314,6 @@ func TestSharedLoadStillHonorsLeaseRevocation(t *testing.T) {
 	leases := newFakeLeases()
 	h := composed(t, leases, func(o *Options) {
 		o.Engine.fixture = []string{"--fake-load", "600ms"}
-		o.Engine.Ready = 2 * time.Second
 	})
 	run, cancelRun := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -316,7 +343,6 @@ func TestSharedLoadSpeculativeAndNormalWaitersShareOneEngine(t *testing.T) {
 	book := &freeBook{fakeLeases: newFakeLeases()}
 	h := freeHost(t, book, func(o *Options) {
 		o.Engine.fixture = []string{"--fake-load", "600ms"}
-		o.Engine.Ready = 2 * time.Second
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
@@ -335,7 +361,7 @@ func TestSharedLoadSpeculativeAndNormalWaitersShareOneEngine(t *testing.T) {
 func TestSharedLoadShutdownJoinsAndReleases(t *testing.T) {
 	requireEnginePeer(t)
 	leases := newFakeLeases()
-	h := composed(t, leases, func(o *Options) { o.Engine.fixture = []string{"--fake-load", "30s"}; o.Engine.Ready = 2 * time.Second })
+	h := composed(t, leases, func(o *Options) { o.Engine.fixture = []string{"--fake-load", "30s"} })
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	if _, err := h.Ensure(ctx, "tiny:1b"); WordOf(err) != "engine:loading" {

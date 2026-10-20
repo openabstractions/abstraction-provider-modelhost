@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/openabstractions/abstraction-facade/go/programfiles"
 	"github.com/openabstractions/abstraction-provider-kit/go/modelplace"
@@ -29,15 +30,16 @@ func (h *Host) modelEngine(model Model, object Object) Engine {
 
 // modelEngines is model's launch for object, then the smaller launches the
 // same curated model can run instead, largest first: the planned context in
-// fewer resident slots, then each smaller per-conversation size in one slot.
-// The holder loads the largest that fits what is free (resource RES-L9). A
-// model without a context plan, or on a machine whose capacity is unknown,
-// has one launch.
+// fewer resident slots, down to one. The holder loads the largest that fits
+// what is free (resource RES-L9). The context per conversation never drops:
+// that is the person's choice (architect ruling BB of 2026-12-03, section
+// 2). A model without a context plan has one launch.
 func (h *Host) modelEngines(model Model, object Object) []Engine {
 	engine := h.options.Engine
 	engine.Arguments = slices.Clone(engine.Arguments)
 	engine.modelPin = nil
 	engine.modelRecord = ""
+	engine.promptModel = ""
 	// An explicit private provider recipe (including inert test probes) keeps
 	// its forecast. Production chat engines always receive a data profile.
 	profiled := engine.cache == nil
@@ -50,6 +52,9 @@ func (h *Host) modelEngines(model Model, object Object) []Engine {
 			Owners: modelplace.FolderSearch(filepath.Dir(object.Path)).Owners()}
 		id := sha256.Sum256([]byte(model.Store + "/" + model.Object))
 		engine.modelRecord = filepath.Join(filepath.Dir(engine.Record), "models", fmt.Sprintf("gguf-%x.json", id[:]))
+		engine.promptModel = model.Content.SHA256 + ":" + strconv.FormatInt(model.Content.Size, 10)
+	} else if proof, ok := h.contentProof(model, object); ok {
+		engine.promptModel = strings.TrimPrefix(proof.Digest, "sha256:") + ":" + strconv.FormatInt(proof.Size, 10)
 	}
 	if engine.Embeddings {
 		return []Engine{engine}
@@ -60,8 +65,8 @@ func (h *Host) modelEngines(model Model, object Object) []Engine {
 	}
 	plan := h.contextPlan(entry, profiled)
 	engines := []Engine{planEngine(engine, entry, plan, profiled)}
-	// The plan with the smaller RAM prompt cache comes before any smaller
-	// context, and every smaller plan keeps that cache.
+	// The plan with the smaller RAM prompt cache comes before fewer slots,
+	// and every smaller plan keeps that cache.
 	if lower, ok := smallerCache(engines[0], entry.Family, profiled); ok {
 		engines = append(engines, lower)
 	}
@@ -79,12 +84,8 @@ func (h *Host) modelEngines(model Model, object Object) []Engine {
 // evidence: its digest and size. False for a source without evidence, stale
 // evidence, or a file no entry names.
 func (h *Host) curatedEntry(model Model, object Object) (modelwire.FitEntry, bool) {
-	prover, ok := h.options.Source.(contentProver)
+	proof, ok := h.contentProof(model, object)
 	if !ok {
-		return modelwire.FitEntry{}, false
-	}
-	proof, current := prover.ContentProof(model.Store, model.Object)
-	if !current || proof.Evidence != content.EvidenceHashed || proof.Partial || proof.Modified == "" || proof.Size != object.Size || proof.Locator != object.Locator {
 		return modelwire.FitEntry{}, false
 	}
 	// The existing model-owned parser returns curated entries even when a
@@ -99,6 +100,22 @@ func (h *Host) curatedEntry(model Model, object Object) (modelwire.FitEntry, boo
 		}
 	}
 	return modelwire.FitEntry{}, false
+}
+
+// contentProof is the source's current hashed evidence for object, the
+// file model binds: false for a source without evidence, stale or partial
+// evidence, or evidence for another file or size.
+func (h *Host) contentProof(model Model, object Object) (content.Object, bool) {
+	prover, ok := h.options.Source.(contentProver)
+	if !ok {
+		return content.Object{}, false
+	}
+	proof, current := prover.ContentProof(model.Store, model.Object)
+	if !current || proof.Evidence != content.EvidenceHashed || proof.Partial || proof.Modified == "" || proof.Size != object.Size ||
+		proof.Locator != object.Locator || !strings.HasPrefix(proof.Digest, "sha256:") {
+		return content.Object{}, false
+	}
+	return proof, true
 }
 
 // planEngine is engine launched at plan: its context arguments, its cache
@@ -130,36 +147,23 @@ func smallerCache(engine Engine, family string, profiled bool) (Engine, bool) {
 	return engine, true
 }
 
-// smallerPlans are the loads below plan that keep the model serving, largest
-// first: plan's context in each fewer resident slot, then each smaller size
-// the machine fits in one slot. Each carries its own memory need. A plan
-// without a family, or without a known need, has none.
+// smallerPlans are the loads below plan that keep the model serving at
+// plan's context, largest first: one fewer resident slot each, down to one.
+// Each carries its own memory need. A plan without a family, or without a
+// known need, has none.
 func smallerPlans(family string, plan enginePlan) []enginePlan {
 	if plan.family == "" || plan.need <= 0 {
 		return nil
 	}
 	var out []enginePlan
-	add := func(context int64, slots int) {
-		need, ok := modelservice.ContextNeed(family, context, slots)
-		if !ok || need >= plan.need {
-			return
-		}
-		smaller := enginePlan{context: context, slots: slots, family: family, need: need}
-		for _, size := range plan.sizes {
-			if size < context {
-				smaller.smaller = size
-			}
-		}
-		smaller.sizes = plan.sizes
-		out = append(out, smaller)
-	}
 	for slots := plan.slots - 1; slots >= 1; slots-- {
-		add(plan.context, slots)
-	}
-	for i := len(plan.sizes) - 1; i >= 0; i-- {
-		if size := plan.sizes[i]; size < plan.context {
-			add(size, 1)
+		need, ok := modelservice.ContextNeed(family, plan.context, slots)
+		if !ok || need >= plan.need {
+			continue
 		}
+		smaller := plan
+		smaller.slots, smaller.need = slots, need
+		out = append(out, smaller)
 	}
 	return out
 }
@@ -171,7 +175,8 @@ type enginePlan struct {
 	context int64
 	slots   int
 	// family names the planned family, empty for no plan; smaller is the
-	// next smaller per-conversation size that fits, zero for none.
+	// next smaller per-conversation size that fits, zero for none: the size
+	// a load that did not fit offers the person (offerSmallerContext).
 	family  string
 	smaller int64
 	// need is the model owner's memory for this plan: weights, the KV of
@@ -202,13 +207,6 @@ func (h *Host) contextPlan(entry modelwire.FitEntry, profiled bool) enginePlan {
 	plan, ok := modelservice.PlanContext(entry.Family, capacity, chosen)
 	if !ok {
 		return enginePlan{context: entry.Context}
-	}
-	// A load that did not fit lowers this family's context until the
-	// person's choice changes (fitFallback).
-	if limit := h.contextLimit(entry.Family); limit > 0 && plan.Context > limit {
-		if lowered, ok := modelservice.PlanContext(entry.Family, capacity, limit); ok && lowered.Context <= limit {
-			plan = lowered
-		}
 	}
 	out := enginePlan{context: plan.Context, slots: plan.Slots, family: entry.Family, need: plan.NeedBytes, sizes: plan.Sizes}
 	if need, ok := modelservice.ContextNeed(entry.Family, out.context, max(out.slots, 1)); ok {
@@ -242,7 +240,8 @@ func curatedModelArguments(configured []string, entry modelwire.FitEntry) []stri
 // planArguments maps plan onto llama.cpp's --ctx-size and --parallel. An
 // operator's explicit --parallel, --ctx-size or --kv-unified that disagrees
 // with the plan keeps the operator's whole choice and drops the resident
-// slots.
+// slots; without their own --ctx-size each conversation still gets the
+// plan's context.
 func planArguments(configured []string, entry modelwire.FitEntry, plan enginePlan) []string {
 	args, err := EngineArguments(configured)
 	if err != nil {
@@ -269,7 +268,13 @@ func planArguments(configured []string, entry modelwire.FitEntry, plan enginePla
 		resident = false
 	}
 	if !resident {
-		window = entry.Context
+		// The operator's slots still serve the plan's per-conversation
+		// context: each divided slot holds a share of --ctx-size.
+		window = plan.context
+		if n, err := strconv.Atoi(values["--parallel"]); err == nil && n > 1 && !flags["--kv-unified"] &&
+			engineProfiles[entry.Family].SlotContext == slotContextDivided && window <= math.MaxInt64/int64(n) {
+			window *= int64(n)
+		}
 	}
 	if window > 0 && !flags["--ctx-size"] {
 		args = append(args, "--ctx-size", strconv.FormatInt(window, 10))

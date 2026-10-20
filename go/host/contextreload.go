@@ -5,19 +5,37 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/openabstractions/abstraction-resource/go/holder"
 )
 
-// contextState is the model host's side of decision D's reload and fit
-// fallback (2026-11-08). loaded is the context plan each loaded name runs;
-// stale names a loaded model whose family's chosen context changed, unloaded
-// once no request uses it so the next request loads at the new size; limit is
-// a family's per-conversation ceiling after a load at the planned size did not
-// fit, kept until the person's choice for that family changes.
+// contextState is the model host's side of decision D's reload (2026-11-08).
+// loaded is the context plan each loaded name runs; stale names a loaded
+// model whose family's chosen context changed, unloaded once no request uses
+// it so the next request loads at the new size.
 type contextState struct {
 	mu     sync.Mutex
 	loaded map[string]enginePlan
 	stale  map[string]bool
-	limit  map[string]int64
+	// pending wakes contextLoop when a change leaves a stale model in use.
+	pending chan struct{}
+}
+
+// pendingSignal is the channel that wakes contextLoop.
+func (c *contextState) pendingSignal() chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.pending == nil {
+		c.pending = make(chan struct{}, 1)
+	}
+	return c.pending
+}
+
+// staleCount is how many changed models still wait to unload.
+func (c *contextState) staleCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.stale)
 }
 
 // recordContextLoad keeps the plan name's current launch runs.
@@ -59,45 +77,36 @@ func (h *Host) LoadedContexts() map[string]int64 {
 	return out
 }
 
-func (h *Host) contextLimit(family string) int64 {
-	c := &h.context
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.limit[family]
-}
-
-// fitFallback lowers name's family to the next smaller size that fits after
-// its load at the planned size did not fit, and reports whether one exists.
-// It applies once: the lowered load records a plan with its own smaller size,
-// and the caller retries a single time.
-func (h *Host) fitFallback(name string) bool {
+// offerSmallerContext is err, a load of name that did not fit, with the
+// next smaller per-conversation size the person may choose for its family.
+// The plan is never lowered here: the context drops below the model's only
+// by the person's choice (architect ruling BB of 2026-12-03, section 2). Any
+// other error, and a plan with no smaller size, is err unchanged.
+func (h *Host) offerSmallerContext(name string, err error) error {
+	word := WordOf(err)
+	if word != EngineDoesNotFit && word != holder.WordInsufficient {
+		return err
+	}
 	c := &h.context
 	c.mu.Lock()
 	plan, ok := c.loaded[name]
-	if !ok || plan.family == "" || plan.smaller <= 0 {
-		c.mu.Unlock()
-		return false
-	}
-	if c.limit == nil {
-		c.limit = map[string]int64{}
-	}
-	c.limit[plan.family] = plan.smaller
 	c.mu.Unlock()
-	if h.loadLogger != nil {
-		h.loadLogger.Warn("model context does not fit; retrying smaller", "family", plan.family, "model", name,
-			"context", plan.context, "slots", plan.slots, "retry_context", plan.smaller)
+	if !ok || plan.family == "" || plan.smaller <= 0 {
+		return err
 	}
-	return true
+	if h.loadLogger != nil {
+		h.loadLogger.Warn("model context does not fit; a smaller context is offered", "family", plan.family, "model", name,
+			"context", plan.context, "slots", plan.slots, "offered_context", plan.smaller)
+	}
+	return refuse(word, "%v; choose a context of %d tokens per conversation for %s to load it on this computer", err, plan.smaller, name)
 }
 
 // ContextChanged tells the host that the person's context for family
-// changed. The family's fit fallback ends, and each loaded model of that
-// family is unloaded once no request uses it; the next request loads it at
+// changed. Each loaded model of that family is unloaded once no request uses it; the next request loads it at
 // the new size.
 func (h *Host) ContextChanged(family string) {
 	c := &h.context
 	c.mu.Lock()
-	delete(c.limit, family)
 	for name, plan := range c.loaded {
 		if plan.family == family && h.Loaded(name) {
 			if c.stale == nil {
@@ -108,6 +117,12 @@ func (h *Host) ContextChanged(family string) {
 	}
 	c.mu.Unlock()
 	h.applyContextChanges()
+	if c.staleCount() > 0 {
+		select {
+		case c.pendingSignal() <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // applyContextChanges unloads each stale model that no request uses and
@@ -135,21 +150,32 @@ func (h *Host) applyContextChanges() {
 	}
 }
 
-// contextLoop applies pending context changes each renew interval, which is
-// how a model in use at the change unloads once its request ends.
+// contextLoop applies pending context changes each renew interval while a
+// changed model is still in use, which is how it unloads once its request
+// ends. With no change pending it waits without a timer.
 func (h *Host) contextLoop(ctx context.Context) {
 	every := h.options.Renew
 	if every <= 0 {
 		every = DefaultRenew
 	}
-	ticker := time.NewTicker(every)
-	defer ticker.Stop()
+	pending := h.context.pendingSignal()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			h.applyContextChanges()
+		case <-pending:
 		}
+		timer := time.NewTimer(every)
+		for h.context.staleCount() > 0 {
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			h.applyContextChanges()
+			timer.Reset(every)
+		}
+		timer.Stop()
 	}
 }

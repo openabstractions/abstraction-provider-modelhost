@@ -111,10 +111,10 @@ func TestChatLeasesItsPlanWhenAlone(t *testing.T) {
 }
 
 // Beside a picture engine the model first keeps its plan with the smaller
-// prompt cache, then drops a resident slot; with less room it takes the
-// largest size that fits. The context it reports is the one it loaded, never
-// the plan it could not get.
-func TestChatTakesTheLargestContextThatFits(t *testing.T) {
+// prompt cache, then drops a resident slot. With less room it still asks for
+// the model's whole context in one slot: memory never lowers the context
+// (ruling BB §2). The context it reports is the one it loaded.
+func TestChatKeepsItsContextAndDropsSlots(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		free          int64
@@ -125,8 +125,7 @@ func TestChatTakesTheLargestContextThatFits(t *testing.T) {
 	}{
 		{"the smaller cache fits", 91 << 29, "524288", "2", 262144, 2, 1024},
 		{"one slot fits", 40 << 30, "262144", "1", 262144, 1, 1024},
-		{"a smaller size fits", 32 << 30, "65536", "1", 65536, 1, 1024},
-		{"nothing fits: asks for the smallest", 20 << 30, "32768", "1", 32768, 1, 1024},
+		{"less room asks for the whole context", 20 << 30, "262144", "1", 262144, 1, 1024},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, book, launched := sizedHost(t, tc.free)

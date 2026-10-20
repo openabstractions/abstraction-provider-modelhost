@@ -9,8 +9,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/openabstractions/abstraction-facade/go/programfiles"
 	"github.com/openabstractions/abstraction-identity/go/trustedpath"
+	"github.com/openabstractions/abstraction-provider-kit/go/abstraction/provider/engine"
 	"github.com/openabstractions/abstraction-provider-kit/go/sdcpp"
 
 	identity "github.com/openabstractions/abstraction-identity"
@@ -25,51 +25,34 @@ const videoReview = "research/security-reviews/stable-diffusion.cpp-master-843-4
 const hummingbirdReview = "research/security-reviews/hummingbird-xt-i2v-files.md"
 
 // PinnedVideoEngine is the reviewed stable-diffusion.cpp release for a
-// platform. Only the Windows x64 Vulkan build has a review.
+// platform, read from the bundled stable-diffusion.cpp-vulkan package's
+// manifest (KIT-PK2). Only the Windows x64 Vulkan build has a review.
 func PinnedVideoEngine(goos, goarch string) (EnginePin, bool) {
-	if goos == "windows" && goarch == "amd64" {
-		return SdCppMaster843WindowsVulkan, true
-	}
-	return EnginePin{}, false
+	return bundledPin(videoPackage, engine.KitSdcpp, videoContract, goos, goarch)
 }
 
-// SdCppMaster843WindowsVulkan is stable-diffusion.cpp master-843-462d675,
-// Windows x64 Vulkan. The archive's size and SHA-256 equal GitHub's asset
-// digest (research/security-reviews/stable-diffusion.cpp-master-843-462d675.md);
-// the 21 files are the archive's entries, all kept (base review condition 2,
-// video addendum condition 1), recorded byte for byte from the reviewed
-// archive as the Lemonade provider's SDCppVulkan manifest records them.
-var SdCppMaster843WindowsVulkan = EnginePin{
-	Release:       "master-843-462d675",
-	Archive:       "sd-master-462d675-bin-win-vulkan-x64.zip",
-	ArchiveURL:    "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-843-462d675/sd-master-462d675-bin-win-vulkan-x64.zip",
-	ArchiveSize:   38865230,
-	ArchiveSHA256: "b9248856707de2e125538ede8a7dc71a9d800bba67e469e60881dae2a5a1c0a2",
-	Program:       "sd-server.exe",
-	Review:        videoReview,
-	Files: []programfiles.File{
-		{Path: "ggml-base.dll", Size: 657920, SHA256: "fc4b7d28e9057d915e68a06debe65b4d89eea2a2a0b1d716d6d7a442ad4519c0"},
-		{Path: "ggml-cpu-alderlake.dll", Size: 832000, SHA256: "3a5ab1f52648ff40f73be578f24fba2bfd4eb3680daf66e24b009a70db25488c"},
-		{Path: "ggml-cpu-cannonlake.dll", Size: 876544, SHA256: "8720650111b2856cfdfb8f7a51a5ed7a129fbf78400564f511201a4778218cde"},
-		{Path: "ggml-cpu-cascadelake.dll", Size: 874496, SHA256: "10cf847bdd439ed2598e49b701c0565a516aae359242f7b205914b9d08c529d2"},
-		{Path: "ggml-cpu-haswell.dll", Size: 833024, SHA256: "85afeea59a3f613b60b0415f1d766cd11ea9a600e5d8be0f9bc26e73a692dbdf"},
-		{Path: "ggml-cpu-icelake.dll", Size: 874496, SHA256: "99aec7f7b42db3b0aca854a0903180fd934f1378c6d6dda04333b23a54d06be0"},
-		{Path: "ggml-cpu-sandybridge.dll", Size: 806400, SHA256: "70fc87cc9b6bd54d71c67750f5d5c96de85bf811da89081062f65690b314749b"},
-		{Path: "ggml-cpu-skylakex.dll", Size: 876544, SHA256: "87a86bf4262e5c3bc03d261088eeaa2711e9dca2bf7f35c35ff8014a6080e739"},
-		{Path: "ggml-cpu-sse42.dll", Size: 793600, SHA256: "72c99ca5c9bd4572fb2a4db3e07a752d924d73ed2192246e98fa146a7a3c4747"},
-		{Path: "ggml-cpu-x64.dll", Size: 794112, SHA256: "8e9ca8084955e08b5dc82373f18003c1e8e970bd6d0147e9ffb8773377448a67"},
-		{Path: "ggml-vulkan.dll", Size: 50544640, SHA256: "76eb7a34115da8a5ef8a8e2d065ade87ef624fc966a9be38501f533e3d59b9ba"},
-		{Path: "ggml.dll", Size: 63488, SHA256: "5c1bd056e0019853b5cd3273685a355db3a7a0d89ec0c705a63dbef94f30e565"},
-		{Path: "ggml.txt", Size: 1099, SHA256: "bcd8ec749126d45cb06737d0690295d73df4b6e7e194205bcf91190368f27285"},
-		{Path: "libsharpyuv.dll", Size: 24576, SHA256: "6ea16345927abecd4aab1ae403b2f8d1fdce7108c564d27fae31ceb697c465bd"},
-		{Path: "libwebp.dll", Size: 373248, SHA256: "5106ef770c86a86ce608c3552392cbc1b6f7239765eced7715d862cce308de01"},
-		{Path: "libwebpmux.dll", Size: 41984, SHA256: "a1d37240c9b0c88f3da51475e831b0e57d45f14cf70e5215624c0b193f38f6f2"},
-		{Path: "sd-cli.exe", Size: 642560, SHA256: "c8ca2f7f415c0e0a5df7ded0837a5810e22e326870af72b3bedf207f4508f65d"},
-		{Path: "sd-server.exe", Size: 1112064, SHA256: "e45bbbe59f30746a7933c63c400a00996b8a3059335bae878b11bbdc555dceae"},
-		{Path: "stable-diffusion.cpp.txt", Size: 1082, SHA256: "4e76049398df734a97db46f3bd4b5cbc460cb5f6bfaf737cdc3d6fbb8ab3de27"},
-		{Path: "stable-diffusion.dll", Size: 52770816, SHA256: "e48ad012df24d1098feb46e2127a3c37b4035f16e44b5a485da019597074b742"},
-		{Path: "webm.dll", Size: 328192, SHA256: "898533cd95c668f9dc500e28e4bccbd4f84e8c7bd8074ddea753ee591d3c1791"},
-	},
+// PinnedOAVideoEngine is OA's own sd-server build for a platform, read from
+// the bundled stable-diffusion.cpp-oa-vulkan package's manifest: the same
+// commit with OA's patch, serving its inherited endpoint (KIT-PK2,
+// adopters/sdcpp).
+func PinnedOAVideoEngine(goos, goarch string) (EnginePin, bool) {
+	return bundledPin(oaVideoPackage, engine.KitSdcpp, videoContract, goos, goarch)
+}
+
+// OAVideoBuild is OA's sd-server build as modelhostd installed it for the
+// state folder, or nil when no installed folder is recorded there: the
+// build a video launch runs when its folder proves (ENGINE-E7, point D).
+func OAVideoBuild(state, goos, goarch string) *VideoBuild {
+	pin, ok := PinnedOAVideoEngine(goos, goarch)
+	if !ok {
+		return nil
+	}
+	record := VideoEngineRecord(state, pin)
+	root, err := RecordedRoot(record)
+	if err != nil {
+		return nil
+	}
+	return &VideoBuild{Program: filepath.Join(root, pin.Program), Pin: pin, Record: record}
 }
 
 // Model roles: the sd-server option each pinned file is passed with. An

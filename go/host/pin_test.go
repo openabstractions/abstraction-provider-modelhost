@@ -7,18 +7,52 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/openabstractions/abstraction-facade/go/programfiles"
 	"github.com/openabstractions/abstraction-identity/fileid"
 	"github.com/openabstractions/abstraction-identity/go/privatedir"
 )
+
+func TestBundledEngineChecksItsOwnProcessBeforeOpeningArchive(t *testing.T) {
+	base := t.TempDir()
+	pin := reviewedChatPin()
+	archive := filepath.Join(base, pin.Bundle.Name)
+	root, record := filepath.Join(base, "engine"), filepath.Join(base, "record")
+	files := programfiles.NewVerifier(programfiles.Options{})
+	want := programfiles.RefuseElevated()
+	for _, tc := range []struct {
+		name    string
+		install func(context.Context, *programfiles.Verifier, EnginePin, string, string, string) (string, error)
+	}{
+		{"install", InstallBundledEngine},
+		{"restore", RestoreBundledEngine},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			program, err := tc.install(t.Context(), files, pin, archive, root, record)
+			if program != "" {
+				t.Fatalf("failed archive returned program %s", program)
+			}
+			if want != nil {
+				if !errors.Is(err, programfiles.ErrArchive) || err.Error() != want.Error() {
+					t.Fatalf("bundle installer = %v, want caller refusal %v", err, want)
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("ordinary process did not reach missing bundle: %v", err)
+			}
+			if entries, err := os.ReadDir(base); err != nil || len(entries) != 0 {
+				t.Fatalf("bundle installer changed the fixture folder: %v %v", entries, err)
+			}
+		})
+	}
+}
 
 func TestRuntimeReleaseInputMatchesProviderPin(t *testing.T) {
 	data, err := os.ReadFile(privateInput(t, "..", "..", "..", "..", "monitor", "internal", "setup", "vc_runtime_asset.json"))
@@ -38,7 +72,7 @@ func TestRuntimeReleaseInputMatchesProviderPin(t *testing.T) {
 	if err := json.Unmarshal(data, &asset); err != nil {
 		t.Fatal(err)
 	}
-	pin := LlamaCppB10825WindowsVulkan.Runtime
+	pin := reviewedChatPin().Runtime
 	if asset.Runtime.Name != pin.Name || asset.Runtime.Version != pin.Version || asset.Runtime.Folder != pin.Folder || len(asset.Runtime.Files) != len(pin.Files) {
 		t.Fatal("runtime release input differs from the provider pin")
 	}
@@ -68,7 +102,7 @@ func TestBareContentDigestGrammar(t *testing.T) {
 func TestAnEngineOutsideThePinIsRefusedBeforeTheLease(t *testing.T) {
 	leases := newFakeLeases()
 	h := composed(t, leases, func(o *Options) {
-		o.Engine = Engine{Program: engineProgram(t), Ready: 30 * time.Second, Sockets: socketFolder(t)}
+		o.Engine = Engine{Program: engineProgram(t), Ready: testReady(t), Sockets: socketFolder(t)}
 	})
 	_, err := h.Ensure(context.Background(), "tiny:1b")
 	if WordOf(err) != NoEngine {
@@ -176,11 +210,11 @@ func TestTheEngineRunsInItsProvenFolder(t *testing.T) {
 	}
 }
 
-// The pin is the reviewed b10825 Windows Vulkan archive, and it is the only
-// pin: no other platform launches an engine.
+// The pin is OA's b10825 Windows Vulkan build, and it is the only pin: no
+// other platform launches an engine.
 func TestThePinnedReleaseIsTheReviewedB10825(t *testing.T) {
 	pin, ok := PinnedEngine("windows", "amd64")
-	if !ok || pin.Release != "b10825" {
+	if !ok || pin.Release != "b10825-oa.1" {
 		t.Fatalf("windows/amd64 pin = %+v, %v", pin.Release, ok)
 	}
 	for _, platform := range [][2]string{{"linux", "amd64"}, {"darwin", "arm64"}, {"windows", "arm64"}} {
@@ -191,74 +225,45 @@ func TestThePinnedReleaseIsTheReviewedB10825(t *testing.T) {
 	if err := pin.valid(); err != nil {
 		t.Fatal(err)
 	}
-	if pin.ArchiveSize != 35227898 || pin.ArchiveSHA256 != "8907e5f3b74cb57d93fd94e187a87d85be24dc64e3b0ff2bc1b287da17b31446" {
-		t.Fatalf("archive pin %d %s", pin.ArchiveSize, pin.ArchiveSHA256)
+	// The archive is OA's build ZIP (adopters/llamacpp/build_native.py
+	// bundle): the programs and libraries native-inputs.json names and
+	// llama.cpp's licence text, and nothing else.
+	if pin.Archive != "llama-b10825-oa.1-build-win-vulkan-x64.zip" || pin.ArchiveURL != "" || pin.ArchiveSize <= 0 {
+		t.Fatalf("archive pin %s %q %d", pin.Archive, pin.ArchiveURL, pin.ArchiveSize)
 	}
-	if len(pin.Files)+len(pin.Excluded) != 52 {
-		t.Fatalf("%d kept and %d excluded entries, wanted the archive's 52", len(pin.Files), len(pin.Excluded))
-	}
-	for _, name := range []string{"llama-server.exe", "llama-server-impl.dll", "llama-common.dll", "llama.dll",
-		"mtmd.dll", "ggml.dll", "ggml-base.dll", "libomp.dll", "ggml-vulkan.dll", "ggml-cpu-x64.dll"} {
-		if !kept(pin, name) {
-			t.Fatalf("%s is not kept", name)
-		}
-	}
-	for _, name := range []string{"ggml-rpc-server.exe", "ggml-rpc.dll", "llama-cli.exe", "llama.exe"} {
-		if kept(pin, name) {
-			t.Fatalf("%s is kept; review condition 5 excludes it", name)
-		}
-	}
-	// A subtest, so a skipped manifest comparison leaves the review check
-	// below to run.
-	t.Run("review manifest.tsv", func(t *testing.T) { compareReviewManifest(t, pin) })
-	// The digests are the review's first observation. The review lives in
-	// the private repository; a split module has no copy to compare with.
-	review, err := os.ReadFile(filepath.Join("..", "..", "..", "..", filepath.FromSlash(pin.Review)))
+	raw, err := os.ReadFile(privateInput(t, "..", "..", "..", "..", "adopters", "llamacpp", "native-inputs.json"))
 	if err != nil {
-		t.Skipf("review not in this tree: %v", err)
+		t.Fatal(err)
 	}
-	for _, f := range append(pin.Files, programfiles.File{Path: pin.Archive, SHA256: pin.ArchiveSHA256}) {
-		if !bytes.Contains(review, []byte(f.SHA256)) {
-			t.Fatalf("%s %s is not the review's digest", f.Path, f.SHA256)
+	var recipe struct {
+		Build struct {
+			Outputs  []string `json:"outputs"`
+			Licences []struct {
+				Name string `json:"name"`
+			} `json:"licences"`
+		} `json:"build"`
+	}
+	if err := json.Unmarshal(raw, &recipe); err != nil {
+		t.Fatal(err)
+	}
+	want := slices.Clone(recipe.Build.Outputs)
+	for _, l := range recipe.Build.Licences {
+		want = append(want, l.Name)
+	}
+	slices.Sort(want)
+	var got []string
+	for _, f := range pin.Files {
+		got = append(got, f.Path)
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Fatalf("kept files %v, the recipe builds %v", got, want)
+	}
+	for _, name := range []string{"ggml-rpc-server.exe", "ggml-rpc.dll", "llama-cli.exe", "llama.exe", "libomp.dll"} {
+		if kept(pin, name) {
+			t.Fatalf("%s is kept; OA's build makes only llama-server", name)
 		}
 	}
-}
-
-// compareReviewManifest holds every kept file's size and digest to the
-// review's manifest.tsv ("<name>\t<size>\t<sha256>\t<signature>"), which the
-// review keeps beside its archive copy in the private .build folder. It reads
-// the copy in this checkout's .build or the one beside OA_LLAMA_B10825_ZIP,
-// and skips with the paths it tried when neither is present.
-func compareReviewManifest(t *testing.T, pin EnginePin) {
-	t.Helper()
-	candidates := []string{filepath.Join("..", "..", "..", "..", ".build", "security-review", "llama.cpp-b10825", "manifest.tsv")}
-	if archive := os.Getenv("OA_LLAMA_B10825_ZIP"); archive != "" {
-		candidates = append(candidates, filepath.Join(filepath.Dir(archive), "manifest.tsv"))
-	}
-	for _, candidate := range candidates {
-		raw, err := os.ReadFile(candidate)
-		if err != nil {
-			continue
-		}
-		recorded := map[string]string{}
-		for _, line := range strings.Split(strings.TrimPrefix(string(raw), string(rune(0xfeff))), "\n") {
-			fields := strings.Split(strings.TrimRight(line, "\r"), "\t")
-			if len(fields) >= 3 {
-				recorded[fields[0]] = fields[1] + "\t" + fields[2]
-			}
-		}
-		if len(recorded) != len(pin.Files)+len(pin.Excluded) {
-			t.Fatalf("%s lists %d entries, the pin accounts for %d", candidate, len(recorded), len(pin.Files)+len(pin.Excluded))
-		}
-		for _, f := range pin.Files {
-			if got, want := recorded[f.Path], strconv.FormatInt(f.Size, 10)+"\t"+f.SHA256; got != want {
-				t.Fatalf("%s: %s records %q, the pin %q", f.Path, candidate, got, want)
-			}
-		}
-		t.Logf("sizes and digests equal %s", candidate)
-		return
-	}
-	t.Skipf("no review manifest.tsv at %s; set OA_LLAMA_B10825_ZIP to the reviewed archive beside it", strings.Join(candidates, " or "))
 }
 
 func kept(pin EnginePin, name string) bool {
@@ -461,6 +466,12 @@ func TestInstallBundledEngineRestagesAFolderFromTheEarlierPin(t *testing.T) {
 		t.Fatal("the earlier pin's folder proved against the pin with the runtime")
 	}
 	program, err := InstallBundledEngine(context.Background(), v, updated, newBundle, dir, record)
+	if runtime.GOOS != "windows" {
+		if !errors.Is(err, programfiles.ErrArchive) || strings.Join(folderNames(t, dir), ",") != "ggml.dll,llama-server.exe" {
+			t.Fatalf("the previous Unix tree was changed or the replacement was accepted: %v", err)
+		}
+		return
+	}
 	if err != nil {
 		t.Fatalf("restaging the earlier pin's folder: %v", err)
 	}
@@ -590,10 +601,10 @@ func TestInstallTheReviewedArchive(t *testing.T) {
 	}
 	v := programfiles.NewVerifier(programfiles.Options{ACL: openACL{}})
 	dir := filepath.Join(t.TempDir(), "llama.cpp-b10825")
-	record := EngineRecord(t.TempDir(), LlamaCppB10825WindowsVulkan)
+	record := EngineRecord(t.TempDir(), reviewedChatPin())
 	// The publisher's ZIP lacks the app-local Visual C++ runtime the pin
 	// requires; the reviewed archive is refused before anything is staged.
-	if _, err := InstallEngine(context.Background(), v, LlamaCppB10825WindowsVulkan, archive, dir, record); err == nil ||
+	if _, err := InstallEngine(context.Background(), v, reviewedChatPin(), archive, dir, record); err == nil ||
 		!strings.Contains(err.Error(), "lacks the Microsoft Visual C++") {
 		t.Fatalf("install from the publisher archive = %v", err)
 	}
@@ -613,21 +624,21 @@ func TestInstallTheReviewedBundle(t *testing.T) {
 	}
 	v := programfiles.NewVerifier(programfiles.Options{ACL: openACL{}})
 	dir := filepath.Join(t.TempDir(), "llama.cpp-b10825")
-	record := EngineRecord(t.TempDir(), LlamaCppB10825WindowsVulkan)
-	program, err := InstallBundledEngine(context.Background(), v, LlamaCppB10825WindowsVulkan, bundle, dir, record)
+	record := EngineRecord(t.TempDir(), reviewedChatPin())
+	program, err := InstallBundledEngine(context.Background(), v, reviewedChatPin(), bundle, dir, record)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := len(LlamaCppB10825WindowsVulkan.Files) + len(LlamaCppB10825WindowsVulkan.Runtime.Files)
+	want := len(reviewedChatPin().Files) + len(reviewedChatPin().Runtime.Files)
 	if n := len(folderNames(t, dir)); n != want {
 		t.Fatalf("staged %d files, wanted %d", n, want)
 	}
-	for _, f := range LlamaCppB10825WindowsVulkan.Runtime.Files {
+	for _, f := range reviewedChatPin().Runtime.Files {
 		if _, err := os.Stat(filepath.Join(dir, f.Path)); err != nil {
 			t.Fatalf("the runtime file %s is not beside the engine: %v", f.Path, err)
 		}
 	}
-	e := Engine{Program: program, Pin: LlamaCppB10825WindowsVulkan, Record: record, Files: v}
+	e := Engine{Program: program, Pin: reviewedChatPin(), Record: record, Files: v}
 	if err := e.present(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -638,7 +649,7 @@ func TestInstallTheReviewedBundle(t *testing.T) {
 // imports name, app-locally: the engine folder holds them beside the kept
 // files, the bundle proof requires them, and the published pin names them.
 func TestThePinCarriesTheVisualCppRuntimeAppLocally(t *testing.T) {
-	pin := LlamaCppB10825WindowsVulkan
+	pin := reviewedChatPin()
 	names := map[string]bool{}
 	for _, f := range pin.Runtime.Files {
 		names[f.Path] = true

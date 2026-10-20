@@ -143,7 +143,7 @@ func TestLivePreloadTokenParity(t *testing.T) {
 	h, err := newTestHost(Options{
 		Models: []Model{{Name: name, Store: "live", Object: "model"}},
 		Engine: Engine{Program: program, Pin: pin, Record: EngineRecord(state, pin), Arguments: arguments,
-			Sockets: sockets, MemoryLimit: 48 << 30, Ready: 10 * time.Minute, Stderr: engineLog},
+			Sockets: sockets, MemoryLimit: 48 << 30, Ready: 10 * time.Minute, tap: engineLog},
 		Source: fakeSource{objects: map[string]Object{"live/model": {Store: "live", ID: "model", Path: model,
 			File: filepath.Base(model), Family: "live", Size: info.Size()}}},
 		Leases: newFakeLeases(), Idle: time.Hour,
@@ -440,7 +440,7 @@ func measurePreload(t *testing.T, engine Engine, model, out string, options ...p
 		t.Fatal(err)
 	}
 	defer engineLog.Close()
-	engine.Stderr = engineLog
+	engine.tap = engineLog
 	const name = "live:chat"
 	h, err := newTestHost(Options{
 		Models: []Model{{Name: name, Store: "live", Object: "model"}},

@@ -59,7 +59,7 @@ func TestLiveEmbedBGE(t *testing.T) {
 		Models: []Model{{Name: name, Store: "live", Object: "bge"}},
 		Engine: Engine{Program: program, Pin: pin, Record: EngineRecord(state, pin),
 			Arguments:  []string{"--ctx-size", "8192", "--n-gpu-layers", "0", "--parallel", "1", "--ubatch-size", "256", "--no-mmap"},
-			Embeddings: true, Sockets: sockets, MemoryLimit: 4 << 30, Ready: 3 * time.Minute, Stderr: log},
+			Embeddings: true, Sockets: sockets, MemoryLimit: 4 << 30, Ready: 3 * time.Minute, tap: log},
 		Source: fakeSource{objects: map[string]Object{"live/bge": {Store: "live", ID: "bge", Path: model,
 			File: filepath.Base(model), Family: "bge-m3", Size: info.Size()}}},
 		Leases: newFakeLeases(), Idle: time.Hour,
@@ -83,7 +83,7 @@ func TestLiveEmbedBGE(t *testing.T) {
 	engine := router.OpenAICompatible("modelhost", h.Base(name), "/v1", h.Models())
 	engine.Profiles = []string{router.ProfileEmbed}
 	r.SetHosts(engine)
-	provider, err = inference.New(inference.Config{
+	provider, err = newEngineProvider(inference.Config{
 		Router: r,
 		Admit:  modelhostAdmit(h),
 		Decide: func(context.Context, inference.Subject, string, string) (string, error) { return "permitted", nil },

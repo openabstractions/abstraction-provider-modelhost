@@ -252,7 +252,13 @@ func TestChat3NativeLeafRestartIsUnknownWithoutSecondStart(t *testing.T) {
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		h, err := Listen(leafEndpoint, p, program)
+		leafDone, err := listen.UseTestRuntimeLeaf(leafEndpoint)
+		if err != nil {
+			p.Close()
+			return nil, nil, nil, err
+		}
+		t.Cleanup(leafDone)
+		h, err := Listen(p, program)
 		if err != nil {
 			p.Close()
 			return nil, nil, nil, err

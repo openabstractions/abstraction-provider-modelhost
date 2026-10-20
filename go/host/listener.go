@@ -25,6 +25,10 @@ const ListenerNotLoopback = "engine:listener-not-loopback"
 // MODELHOST-L7; abstraction-identity ID-T8).
 const EnginePeer = "engine:peer"
 
+// EngineSandbox is the admission reason for an engine whose start in its
+// prepared sandbox failed (provider kit KIT-S3, KIT-P7).
+const EngineSandbox = refusal.EngineSandbox
+
 // EngineUnreachable is the admission reason for an engine whose socket or
 // port every readiness connect failed to reach for
 // enginehttp.UnreachableFor, with an error a starting engine never gives,

@@ -135,11 +135,9 @@ func (h *Host) ensureShared(ctx context.Context, name string, speculative bool) 
 			}
 			err := ensure(owner, name, h.component(owner, name, model, &amount, &charged, &leased))
 			if err != nil && !speculative {
-				if mapped := h.mapFailure(name, charged, err); WordOf(mapped) == EngineDoesNotFit && h.fitFallback(name) {
-					// One retry at the next smaller context (decision D).
-					leased.Store(false)
-					err = ensure(owner, name, h.component(owner, name, model, &amount, &charged, &leased))
-				}
+				// The context stays the model's or the person's; a load that
+				// did not fit offers the next smaller size (ruling BB §2).
+				err = h.offerSmallerContext(name, h.mapFailure(name, charged, err))
 			}
 			retry := errors.Is(err, holder.ErrSpeculativeCancelled)
 			var failure *holder.Failure

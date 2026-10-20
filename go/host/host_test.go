@@ -45,7 +45,7 @@ var fakeEngine = sync.OnceValues(func() (string, error) {
 		name += ".exe"
 	}
 	target := filepath.Join(dir, name)
-	build := exec.Command("go", "build", "-o", target, "./testdata/fakeengine")
+	build := exec.Command("go", "build", "-buildvcs=false", "-o", target, "./testdata/fakeengine")
 	if out, err := build.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("build fakeengine: %v\n%s", err, out)
 	}
@@ -156,7 +156,7 @@ func fakePin(t *testing.T, program string) EnginePin {
 func pinnedEngine(t *testing.T) Engine {
 	t.Helper()
 	program := engineProgram(t)
-	return Engine{Program: program, Pin: fakePin(t, program), Ready: 30 * time.Second,
+	return Engine{Program: program, Pin: fakePin(t, program), Ready: testReady(t),
 		// Unrelated holder tests isolate weight bytes with an explicit inert
 		// recipe. Profile tests clear this to exercise production selection.
 		cache:   &engineCache{},
@@ -238,6 +238,9 @@ type fakeLeases struct {
 	bindings      map[string]int
 	bindOutcome   res.ProcessBindOutcome
 	beforeRelease func()
+	// lasting answers a renewal of a bound lease as the resource service
+	// does: its renew_by far out, for it lives as long as its process.
+	lasting bool
 	// resources is the resource of every Acquire, in order.
 	resources []string
 	// capacity, when not zero, is the resource's size: an Acquire beyond
@@ -314,6 +317,10 @@ func (f *fakeLeases) Renew(lease string) (res.LeaseChange, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.renews++
+	if f.lasting && f.live[lease] && f.bindings[lease] > 0 {
+		far := time.Now().AddDate(100, 0, 0).UTC().Format(time.RFC3339Nano)
+		return res.LeaseChange{Applied: true, Lease: &res.Lease{ID: lease, RenewBy: far}}, nil
+	}
 	return res.LeaseChange{Applied: f.live[lease]}, nil
 }
 
@@ -364,6 +371,12 @@ func (f *fakeLeases) counts() (acquires int, released []string, answered []strin
 // composed is one host over the fake engine and the fake lease service.
 func composed(t *testing.T, leases *fakeLeases, adjust func(*Options)) *Host {
 	t.Helper()
+	return composedWith(t, leases, adjust, newTestHost)
+}
+
+// composedWith is composed, made by construct.
+func composedWith(t *testing.T, leases *fakeLeases, adjust func(*Options), construct func(Options) (*Host, error)) *Host {
+	t.Helper()
 	path := weightsFile(t, 4096)
 	options := Options{
 		Models: []Model{{Name: "tiny:1b", Store: "fake", Object: "tiny"}},
@@ -378,7 +391,7 @@ func composed(t *testing.T, leases *fakeLeases, adjust func(*Options)) *Host {
 	if adjust != nil {
 		adjust(&options)
 	}
-	h, err := newTestHost(options)
+	h, err := construct(options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -498,7 +511,7 @@ func TestIdleUnloadsAndReleasesTheLease(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go h.Run(ctx)
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := testWaitEnd(t)
 	for {
 		if !h.Loaded("tiny:1b") {
 			break
@@ -544,7 +557,7 @@ func TestOpenOperationKeepsAnIdleModelLoaded(t *testing.T) {
 
 	// The operation retires; the idle unload proceeds.
 	open.Store(false)
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := testWaitEnd(t)
 	for {
 		if !h.Loaded("tiny:1b") {
 			break
@@ -576,7 +589,7 @@ func TestYieldRequestUnloadsAndAnswersYielded(t *testing.T) {
 	go h.Run(ctx)
 	leases.pending <- res.YieldRequest{ID: "ask-1", Resource: "card:0", Amount: 4096, Reason: "another program", Lease: lease}
 
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := testWaitEnd(t)
 	for {
 		_, released, answers := leases.counts()
 		if !h.Loaded("tiny:1b") && len(released) == 1 && len(answers) == 1 {
@@ -643,13 +656,16 @@ func TestEachResidentHasItsOwnIdleClock(t *testing.T) {
 	requireEnginePeer(t)
 	leases := newFakeLeases()
 	h := composedTwo(t, leases, func(o *Options) {
-		o.Idle = 300 * time.Millisecond
+		o.Idle = 2 * time.Second
 		o.Renew = 20 * time.Millisecond
 	})
 	if _, err := h.Ensure(context.Background(), "tiny:1b"); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(150 * time.Millisecond)
+	// The gap between the two loads is how long the test has to see small:2b
+	// still loaded after tiny:1b's engine stopped. A gap of 1 s leaves room
+	// for a slow engine stop on a loaded machine.
+	time.Sleep(time.Second)
 	if _, err := h.Ensure(context.Background(), "small:2b"); err != nil {
 		t.Fatal(err)
 	}
@@ -657,7 +673,7 @@ func TestEachResidentHasItsOwnIdleClock(t *testing.T) {
 	defer cancel()
 	go h.Run(ctx)
 
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := testWaitEnd(t)
 	for h.Loaded("tiny:1b") {
 		if time.Now().After(deadline) {
 			t.Fatal("tiny:1b, loaded first, was never unloaded on its own idle clock")
@@ -668,7 +684,7 @@ func TestEachResidentHasItsOwnIdleClock(t *testing.T) {
 		t.Fatal("small:2b was unloaded on tiny:1b's idle clock instead of its own")
 	}
 
-	deadline = time.Now().Add(10 * time.Second)
+	deadline = testWaitEnd(t)
 	for h.Loaded("small:2b") {
 		if time.Now().After(deadline) {
 			t.Fatal("small:2b was never unloaded on its own idle clock")
@@ -696,7 +712,7 @@ func TestYieldUnloadsOnlyRequestedResident(t *testing.T) {
 
 	leases.pending <- res.YieldRequest{ID: "ask-1", Resource: "card:0", Amount: 4096, Reason: "another program", Lease: tinyLease}
 
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := testWaitEnd(t)
 	for h.Loaded("tiny:1b") {
 		if time.Now().After(deadline) {
 			t.Fatal("tiny:1b, the requested resident, was never yielded")
@@ -735,7 +751,7 @@ func TestYieldReleasesTheLeaseTheBookAskedFor(t *testing.T) {
 	defer cancel()
 	go h.Run(ctx)
 	leases.pending <- res.YieldRequest{ID: "ask-older-lease", Resource: "card:0", Amount: 4096, Reason: "another program", Lease: tinyLease}
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := testWaitEnd(t)
 	for {
 		_, _, answered := leases.counts()
 		if len(answered) > 0 {
@@ -776,7 +792,7 @@ func TestYieldRefusesAnActiveModelUntilItsCallEnds(t *testing.T) {
 	go h.Run(ctx)
 	request := res.YieldRequest{ID: "ask-active", Resource: "card:0", Amount: 4096, Reason: "another program", Lease: lease}
 	leases.pending <- request
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := testWaitEnd(t)
 	for {
 		_, released, answered := leases.counts()
 		if len(answered) > 0 {
@@ -821,13 +837,24 @@ func modelhostAdmit(h *Host) inference.Admitter {
 	}
 }
 
+// newEngineProvider is inference.New as modelhostd composes it
+// (service/host.go): the admitted local host is reached through the engine
+// client the configuration names.
+func newEngineProvider(cfg inference.Config) (*inference.Provider, error) {
+	if cfg.LocalHTTP == nil && cfg.HTTP != nil {
+		client := cfg.HTTP
+		cfg.LocalHTTP = func(context.Context, *router.Host) (*http.Client, error) { return client, nil }
+	}
+	return inference.New(cfg)
+}
+
 func modelhostInference(t *testing.T, h *Host, admit inference.Admitter, decide inference.Decider, client *http.Client, profiles ...string) *inference.Provider {
 	t.Helper()
 	r := router.New()
 	engine := router.OpenAICompatible("modelhost", h.Base("tiny:1b"), "/v1", h.Models())
 	engine.Profiles = append([]string(nil), profiles...)
 	r.SetHosts(engine)
-	p, err := inference.New(inference.Config{
+	p, err := newEngineProvider(inference.Config{
 		Router: r,
 		Admit:  admit,
 		Decide: decide,
@@ -873,7 +900,7 @@ func receiveHeldDecision(t *testing.T, calls <-chan *heldDecision) *heldDecision
 	select {
 	case call := <-calls:
 		return call
-	case <-time.After(5 * time.Second):
+	case <-time.After(time.Until(testWaitEnd(t))):
 		t.Fatal("inference Start did not reach the admission barrier")
 		return nil
 	}
@@ -884,7 +911,7 @@ func receiveStart(t *testing.T, starts <-chan infwire.Admission) infwire.Admissi
 	select {
 	case admission := <-starts:
 		return admission
-	case <-time.After(5 * time.Second):
+	case <-time.After(time.Until(testWaitEnd(t))):
 		t.Fatal("inference Start did not return")
 		return infwire.Admission{}
 	}
@@ -928,7 +955,7 @@ func TestPendingInferenceStartBlocksModelYield(t *testing.T) {
 	var admission infwire.Admission
 	select {
 	case admission = <-started:
-	case <-time.After(5 * time.Second):
+	case <-time.After(time.Until(testWaitEnd(t))):
 		t.Fatal("Start did not finish after the decision barrier opened")
 	}
 	if admission.Outcome != infwire.StartOutcomeAccepted {
@@ -1095,7 +1122,7 @@ func TestEmbedProtectsModelThroughSynchronousCall(t *testing.T) {
 	}()
 	select {
 	case <-upstream.entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(time.Until(testWaitEnd(t))):
 		t.Fatal("Embed did not reach its controlled upstream call")
 	}
 	lease := h.Lease("tiny:1b")
@@ -1113,7 +1140,7 @@ func TestEmbedProtectsModelThroughSynchronousCall(t *testing.T) {
 		if result.Outcome != infwire.EmbedOutcomeCompleted || len(result.Vectors) != 1 {
 			t.Fatalf("controlled Embed result %+v", result)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(time.Until(testWaitEnd(t))):
 		t.Fatal("Embed did not return after the upstream barrier opened")
 	}
 	if provider.ActiveForModel("tiny:1b") {
@@ -1151,7 +1178,7 @@ func TestEmbedCancellationReleasesModelActivity(t *testing.T) {
 	}()
 	select {
 	case <-upstream.entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(time.Until(testWaitEnd(t))):
 		t.Fatal("Embed did not reach its controlled upstream call")
 	}
 	lease := h.Lease("tiny:1b")
@@ -1164,7 +1191,7 @@ func TestEmbedCancellationReleasesModelActivity(t *testing.T) {
 		if result.Outcome == infwire.EmbedOutcomeCompleted {
 			t.Fatalf("cancelled Embed completed: %+v", result)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(time.Until(testWaitEnd(t))):
 		t.Fatal("Embed did not return after cancellation")
 	}
 	if provider.ActiveForModel("tiny:1b") {

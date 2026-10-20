@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	logstore "github.com/openabstractions/abstraction-logging/go/service/store"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -17,11 +18,13 @@ import (
 	"github.com/openabstractions/abstraction-facade/go-core/bootstrap"
 	facade "github.com/openabstractions/abstraction-facade/go-core/go/abstraction/facade"
 	"github.com/openabstractions/abstraction-facade/go-core/resolution"
+	facadeclient "github.com/openabstractions/abstraction-facade/go/client"
 	identity "github.com/openabstractions/abstraction-identity"
 	"github.com/openabstractions/abstraction-identity/listen"
 	inference "github.com/openabstractions/abstraction-inference/go"
 	logging "github.com/openabstractions/abstraction-logging/go"
 	"github.com/openabstractions/abstraction-logging/go/service"
+	"github.com/openabstractions/abstraction-logging/go/service/diagnostics"
 )
 
 func TestCacheObservationRecordIsNarrowAndSingle(t *testing.T) {
@@ -66,9 +69,9 @@ func TestCacheObservationRecordIsNarrowAndSingle(t *testing.T) {
 	}
 }
 
-type providerLogRecords chan logging.Record
+type providerLogRecords chan logstore.Record
 
-func (r providerLogRecords) Write(record logging.Record) error { r <- record; return nil }
+func (r providerLogRecords) Write(record logstore.Record) error { r <- record; return nil }
 
 // The child exercises the same private provider composition using an inert
 // selected runtime with independent native executable/principal evidence.
@@ -91,12 +94,16 @@ func TestResolvedDiagnosticsChild(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		return logging.ResolveVerified(ctx, program, selected.Endpoint, selected.Server)
+		handler := logging.NewDefaultHandler(&logging.Options{Program: program, Machine: facadeclient.NewVerified(selected.Endpoint, selected.Server)})
+		if err := handler.Check(ctx); err != nil {
+			return nil, err
+		}
+		return handler, nil
 	}
 	var handler slog.Handler
 	func() {
 		var closeDiagnostics func()
-		handler, closeDiagnostics = logging.ResolveDiagnostics("modelhostd", os.Stderr, resolve)
+		handler, closeDiagnostics = diagnostics.ResolveDiagnostics("modelhostd", os.Stderr, resolve)
 		defer closeDiagnostics()
 		slog.New(handler).Info("provider diagnostics fixture")
 	}()

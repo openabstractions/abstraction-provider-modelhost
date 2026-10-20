@@ -166,7 +166,8 @@ func (k sdKind) Run(ctx context.Context, op *videoOp) {
 		return
 	}
 	params := v.Params(op)
-	body, err := sdcpp.BuildVideoRequest(v.opts.Engine.Set.Preset, params)
+	preset := v.preset(base)
+	body, err := sdcpp.BuildVideoRequest(preset, params)
 	if err != nil {
 		v.Finish(op, wire.VideoStateFailed, reasonOf(err), nil)
 		return
@@ -186,7 +187,7 @@ func (k sdKind) Run(ctx context.Context, op *videoOp) {
 		v.Finish(op, wire.VideoStateFailed, videoEngineRefused, nil)
 		return
 	}
-	v.follow(ctx, op, params, base, job)
+	v.follow(ctx, op, params, preset.OutputFormat, base, job)
 }
 
 // fingerprint is what a video dispatches on the GPU: the model, the pinned
@@ -205,9 +206,10 @@ func (v *videoHost) fingerprint(p sdcpp.VideoParams) gpufault.Fingerprint {
 var errVideoEngineGone = errors.New("the video engine at this address is not running")
 
 // engine is the bound client of the running sd-server at base: each of its
-// connections is bound to the engine's contained tree by the TCP owner
-// table, so a process that took the port after the engine exited receives
-// no byte (inference CONTRACT.md INF-EL2, MODELHOST-L7).
+// connections is bound to the engine's contained tree, on OA's build's
+// inherited endpoint by BindInheritedUnixServer and on the publisher's
+// loopback port by the TCP owner table, so no other process receives a byte
+// (inference CONTRACT.md INF-EL2, MODELHOST-L7, KIT-PK4).
 func (v *videoHost) engine(base string) (*http.Client, error) {
 	p, err := v.runningEngine(base)
 	if err != nil {
@@ -275,7 +277,7 @@ func validJobID(id string) bool {
 // follow polls the engine's job at a bounded interval until it ends, a
 // cancel arrives or the preset's time passes (video addendum conditions 9
 // and 10).
-func (v *videoHost) follow(ctx context.Context, op *videoOp, params sdcpp.VideoParams, base, job string) {
+func (v *videoHost) follow(ctx context.Context, op *videoOp, params sdcpp.VideoParams, format, base, job string) {
 	deadline := time.NewTimer(v.TimeLimit())
 	defer deadline.Stop()
 	poll := time.NewTicker(v.opts.Poll)
@@ -318,7 +320,7 @@ func (v *videoHost) follow(ctx context.Context, op *videoOp, params sdcpp.VideoP
 			v.SetState(op, wire.VideoStateGenerating, 0)
 			v.setStep(op)
 		case sdcpp.JobCompleted:
-			v.complete(op, params, state.Result)
+			v.complete(op, params, format, state.Result)
 			return
 		case sdcpp.JobFailed:
 			v.Finish(op, wire.VideoStateFailed, videoEngineFailed, nil)
@@ -372,19 +374,31 @@ func (v *videoHost) read(ctx context.Context, base, job string) (sdcpp.VideoJob,
 	return state, nil
 }
 
+// preset is the set's preset as the engine at base writes it: OA's build
+// has no WebM writer until libwebp and libwebm have the owner's word, and
+// serves a WebM preset in AVI (ruling 2026-11-28, amendment "the contained
+// engine's launcher", D's WebM). The launch records it once.
+func (v *videoHost) preset(base string) sdcpp.VideoPreset {
+	preset := v.opts.Engine.Set.Preset
+	if p, err := v.runningEngine(base); err == nil && p.videoFormat != "" {
+		preset.OutputFormat = p.videoFormat
+	}
+	return preset
+}
+
 // complete checks the result against what was asked and keeps it in the
 // provider's store as one local delivery (INF-G3).
-func (v *videoHost) complete(op *videoOp, params sdcpp.VideoParams, result *sdcpp.VideoResult) {
-	data, err := result.Container(v.opts.Engine.Set.Preset.OutputFormat, params.Frames, params.FPS)
+func (v *videoHost) complete(op *videoOp, params sdcpp.VideoParams, format string, result *sdcpp.VideoResult) {
+	data, err := result.Container(format, params.Frames, params.FPS)
 	if err != nil {
 		v.Finish(op, wire.VideoStateFailed, videoEngineResult, nil)
 		return
 	}
-	if v.opts.Engine.Set.Preset.OutputFormat == sdcpp.FormatWebM {
+	if format == sdcpp.FormatWebM {
 		data = v.playableSound(data)
 	}
 	media := http.DetectContentType(data)
-	if format := v.opts.Engine.Set.Preset.OutputFormat; media != sdcpp.FormatMIME(format) && !(media == "video/avi" && format == sdcpp.FormatAVI) {
+	if media != sdcpp.FormatMIME(format) && !(media == "video/avi" && format == sdcpp.FormatAVI) {
 		v.Finish(op, wire.VideoStateFailed, videoEngineResult, nil)
 		return
 	}
@@ -449,33 +463,34 @@ func (v *videoHost) stopJob(base, job, state string) {
 	v.host.resources.Unload(v.opts.Model, "video cancel")
 }
 
-// ensureVideo loads the video engine under its lease, on a free loopback
-// port chosen for this launch, and returns where it answers.
+// ensureVideo loads the video engine under its lease, OA's build on its
+// inherited endpoint or the publisher's on a free loopback port chosen for
+// this launch, and returns where it answers.
 func (h *Host) ensureVideo(ctx context.Context) (string, error) {
 	v := h.video
 	engine := v.opts.Engine
 	amount := engine.Set.LeaseBytes()
 	err := h.resources.Ensure(ctx, v.opts.Model, func() (holder.Component, error) {
 		if err := engine.present(ctx); err != nil {
+			var refused *Refusal
+			if errors.As(err, &refused) {
+				return holder.Component{}, refused
+			}
 			return holder.Component{}, refuse(NoEngine, "%v", err)
 		}
-		return holder.Component{Amount: amount, Start: func() (holder.Owned, error) {
-			port, err := FreePort()
-			if err != nil {
-				return nil, err
+		return holder.Component{Amount: amount, Start: func(ctx context.Context) (holder.Owned, error) {
+			// OA's build serves an inherited endpoint and takes no port; the
+			// publisher's fallback listens on a free loopback port.
+			build, why := engine.build(ctx)
+			port := 0
+			if !build.inherited {
+				var err error
+				if port, err = FreePort(); err != nil {
+					return nil, err
+				}
 			}
-			process, err := engine.start(port)
-			if err != nil {
-				return nil, err
-			}
-			v.mu.Lock()
-			v.base, v.process = process.base, process
-			v.mu.Unlock()
-			ready := engine.Ready
-			if ready <= 0 {
-				ready = DefaultVideoReady
-			}
-			return &ownedProcess{name: v.opts.Model, process: process, ready: ready, host: h}, nil
+			process, err := engine.start(build, port, why)
+			return v.ownStartedVideo(process, err)
 		}}, nil
 	})
 	if err != nil {
@@ -484,6 +499,26 @@ func (h *Host) ensureVideo(ctx context.Context) (string, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.base, nil
+}
+
+// ownStartedVideo transfers the occurrence to the holder. A failed
+// handoff with an occurrence is kept for teardown and has no serving client.
+func (v *videoHost) ownStartedVideo(process *Process, err error) (holder.Owned, error) {
+	if process == nil {
+		return nil, err
+	}
+	ready := v.opts.Engine.Ready
+	if ready <= 0 {
+		ready = DefaultVideoReady
+	}
+	owned := &ownedProcess{name: v.opts.Model, process: process, ready: ready, host: v.host}
+	if err != nil {
+		return owned, err
+	}
+	v.mu.Lock()
+	v.base, v.process = process.base, process
+	v.mu.Unlock()
+	return owned, nil
 }
 
 // videoAlive reports whether the video engine last started still runs.
@@ -503,6 +538,25 @@ func (h *Host) videoAlive() bool {
 	default:
 		return true
 	}
+}
+
+// VideoRunsOABuild reports whether the video kind launches OA's sd-server:
+// the build of its last launch, or before the first launch, the build a
+// launch would choose now (ENGINE-E7, point D). False when the video kind is
+// not configured.
+func (h *Host) VideoRunsOABuild() bool {
+	if h.video == nil {
+		return false
+	}
+	h.video.mu.Lock()
+	p := h.video.process
+	h.video.mu.Unlock()
+	if p != nil {
+		return p.endpoint != nil
+	}
+	//unchecked: why OA's build is not taken is recorded at a launch; here only the choice matters
+	b, _ := h.video.opts.Engine.build(context.Background())
+	return b.inherited
 }
 
 // VideoServer is this provider's video@1, for the service host's Video

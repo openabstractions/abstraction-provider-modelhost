@@ -83,7 +83,7 @@ func runVideoJob(t *testing.T, engine host.VideoEngine, model, size string, dura
 		t.Fatal(err)
 	}
 	endpoint := endpointFor(t)
-	served, err := Listen(endpoint, leaf, program)
+	served, err := listenAt(t, endpoint, leaf, program)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +157,7 @@ func runVideoJob(t *testing.T, engine host.VideoEngine, model, size string, dura
 	if _, err := jobs.Bind("caller-scope").Submit(submission); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(90 * time.Second)
+	deadline := testWaitEnd(t)
 	var snapshot *acceptance.OperationSnapshot
 	for time.Now().Before(deadline) {
 		observed, err := jobs.BindOperations("caller-scope").ObserveWork(submission.Identity)

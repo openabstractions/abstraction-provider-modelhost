@@ -5,7 +5,6 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 
 	identity "github.com/openabstractions/abstraction-identity"
 	"github.com/openabstractions/abstraction-identity/listen"
@@ -16,9 +15,11 @@ import (
 	router "github.com/openabstractions/abstraction-router/go"
 )
 
-// chat3Turn is one chat@3 answer as a caller observes it.
+// chat3Turn is one chat@3 answer as a caller observes it: its reasoning,
+// its text, the names of the tools it called in order, and its end.
 type chat3Turn struct {
 	reasoning, text string
+	calls           []string
 	end             *wire.ChatResult
 }
 
@@ -32,8 +33,9 @@ func runChat3Turn(t *testing.T, mediator *inference.Provider, subject inference.
 	}
 	var turn chat3Turn
 	var reasoning, text strings.Builder
-	ctx, done := context.WithTimeout(context.Background(), 30*time.Second)
-	defer done()
+	// The turn waits as long as the caller's own deadline, go test's
+	// -timeout; a loaded host slows the engine and never fails the turn.
+	ctx := t.Context()
 	for cursor := int64(0); turn.end == nil && ctx.Err() == nil; {
 		page := mediator.ObserveV3(ctx, subject, a.Request, cursor, 256, 65536, 1000)
 		if page.Outcome != wire.PageOutcomePage {
@@ -46,6 +48,10 @@ func runChat3Turn(t *testing.T, mediator *inference.Provider, subject inference.
 					reasoning.WriteString(p.Text)
 				case wire.ChatPartKindText:
 					text.WriteString(p.Text)
+				case wire.ChatPartKindToolCall:
+					if p.Name != "" {
+						turn.calls = append(turn.calls, p.Name)
+					}
 				}
 			}
 			if event.End != nil {
@@ -85,9 +91,7 @@ func TestChat3ReasoningEffortReachesALlamaCppModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	routes := router.New(native)
-	surveyCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if err := routes.SurveyContext(surveyCtx); err != nil {
+	if err := routes.SurveyContext(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	mediator, err := inference.New(inference.Config{ChatLogicalOwner: "fixture-runtime-job-owner", Router: routes,

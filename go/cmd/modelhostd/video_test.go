@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/openabstractions/abstraction-facade/go/programfiles"
 	identity "github.com/openabstractions/abstraction-identity"
 	"github.com/openabstractions/abstraction-storage/go/layout"
 )
@@ -68,7 +69,8 @@ func TestVideoEngineInstallRefusesAnUnpinnedArchive(t *testing.T) {
 	}
 	dir := filepath.Join(t.TempDir(), "engine")
 	var out, errs bytes.Buffer
-	status := run([]string{"engine", "install", "--kind", "sdcpp", "--archive", archive, "--dir", dir, "--state", t.TempDir()}, &out, &errs, noEnv)
+	status := runEngine([]string{"install", "--kind", "sdcpp", "--archive", archive, "--dir", dir, "--state", t.TempDir()},
+		&out, &errs, programfiles.RefuseElevated)
 	want := "is not the pinned sd-master-462d675-bin-win-vulkan-x64.zip"
 	if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
 		want = "no reviewed stable-diffusion.cpp release is pinned"
