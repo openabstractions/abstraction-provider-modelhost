@@ -144,6 +144,62 @@ func TestVideoDriverResetStopsTheEngineAndQuarantinesTheRequest(t *testing.T) {
 	}
 }
 
+// MODELHOST-G1, RES-G2, RES-G4: a driver reset while a chat model loads
+// stops the engine before its readiness, and the request reads gpu:reset.
+// The failure is not kept: once the reset settles, the next request starts a
+// new load.
+func TestDriverResetDuringAChatLoadReadsGPUReset(t *testing.T) {
+	requireEnginePeer(t)
+	leases := newFakeLeases()
+	r := newGPURig(t)
+	h := composed(t, leases, func(o *Options) {
+		o.GPU = r.guard
+		o.Engine.fixture = []string{"--fake-load", "60s", "--fake-load-phases"}
+	})
+	loading := make(chan struct{}, 1)
+	ctx := WithLoadProgress(context.Background(), func(string) {
+		select {
+		case loading <- struct{}{}:
+		default:
+		}
+	})
+	ensured := make(chan error, 1)
+	go func() { _, err := h.Ensure(ctx, "tiny:1b"); ensured <- err }()
+	select {
+	case <-loading:
+	case err := <-ensured:
+		t.Fatalf("the load ended before the reset: %v", err)
+	case <-time.After(time.Until(testWaitEnd(t))):
+		t.Fatal("the engine never began loading")
+	}
+
+	r.guard.Report(gpufault.Event{Kind: gpufault.Reset, At: time.Now(), Source: "WerKernel 1001 WATCHDOG"})
+	select {
+	case err := <-ensured:
+		if WordOf(err) != gpufault.WordReset {
+			t.Fatalf("the load stopped by the reset read %v", err)
+		}
+	case <-time.After(time.Until(testWaitEnd(t))):
+		t.Fatal("the load survived the reset")
+	}
+	h.loadWG.Wait()
+	if _, released, _ := leases.counts(); len(released) != 1 {
+		t.Fatalf("released %v", released)
+	}
+
+	waitUntil(t, func() bool { return r.guard.AdmitLoad(context.Background()) == nil })
+	short, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond) // product wait: a request whose deadline ends before the settled load reads engine:loading
+	defer cancel()
+	if _, err := h.Ensure(short, "tiny:1b"); WordOf(err) != "engine:loading" {
+		t.Fatalf("the request after the settle read %v", err)
+	}
+	waitUntil(t, func() bool { acquires, _, _ := leases.counts(); return acquires == 2 })
+	fault := r.nextFault(t)
+	if strings.Join(fault.Engines, ",") != "tiny:1b" {
+		t.Fatalf("fault %+v", fault)
+	}
+}
+
 // MODELHOST-G1, RES-G1: the engine's own device-lost line is a reset even
 // when the platform wrote no record.
 func TestVideoEngineDeviceLostLineIsAReset(t *testing.T) {

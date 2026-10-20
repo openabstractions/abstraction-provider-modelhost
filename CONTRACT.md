@@ -938,7 +938,9 @@ first frame conditions it, and the configured engine arguments) is
 quarantined, so two sets served under one alias never share a quarantine; a `Start` of an identical video is refused `unavailable` with
 `gpu:quarantined` (RES-G3). A queued video waits while the machine is in
 Modern Standby or the driver is coming back; a chat or embed load then reads
-`gpu:standby` or `gpu:resetting` (RES-G4, RES-G5). While a video runs the
+`gpu:standby` or `gpu:resetting` (RES-G4, RES-G5). A chat or embed load that
+a reset stops reads `gpu:reset`, and the provider keeps no record of that
+failure: the first request after the settle starts a new load. While a video runs the
 provider holds the wake lease through leases@1 under the rule
 `abstraction.resource/hold` on `awake` the runtime writes beside the card's
 (MODELHOST-R1); a person who denies that rule still gets the video, and the
@@ -1095,7 +1097,7 @@ started or not at all.
 | `video@1` `Start` | `unsupported_feature` | `size:engine-bound`, `video:engine-bound`, `frame:engine-bound`, `frame:required`, `extension:<key>` | The size, rate, duration, prompt or first frame is beyond the reviewed bounds, or a required extension is not supported (MODELHOST-V6, V7). |
 | `video@1` `Observe` | `failed` | `engine:none`, `lease:*`, `engine:listener-not-loopback`, `engine:unavailable` | The engine folder or a placed model file is not the pin, the lease was refused, or the engine failed its load (MODELHOST-V1, V2, V5). |
 | `video@1` `Observe` | `failed` | `engine:result`, `engine:failed`, `engine:timeout`, `engine:lost`, `engine:refused` | The engine's result was refused, it failed, ran past the time limit, stopped answering, or refused the request (MODELHOST-V8). |
-| `chat@1`, `embed@1` admission | `unavailable` | `gpu:standby`, `gpu:resetting` | The machine is in Modern Standby, or the graphics driver reset and its adapter is not back (MODELHOST-G1). |
+| `chat@1`, `embed@1` admission | `unavailable` | `gpu:standby`, `gpu:resetting`, `gpu:reset` | The machine is in Modern Standby, the graphics driver reset and its adapter is not back, or a reset stopped the model's load (MODELHOST-G1). |
 | `video@1` `Start` | `unavailable` | `gpu:quarantined` | An identical video reset the graphics driver and is paused (MODELHOST-G1). |
 | `video@1` `Observe` | `failed` | `gpu:reset`, `gpu:quarantined`, `gpu:known-bad` | The engine was lost in a driver reset, or the video is paused or its shape is recorded as hanging the GPU (MODELHOST-G1). |
 

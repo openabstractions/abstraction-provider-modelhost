@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"errors"
+	"github.com/openabstractions/abstraction-resource/go/gpufault"
 	"github.com/openabstractions/abstraction-resource/go/holder"
 	"sync/atomic"
 	"time"
@@ -56,6 +57,22 @@ func (h *Host) ensureMeasured(ctx context.Context, name string, speculative bool
 }
 
 const loadFailureRetry = 30 * time.Second
+
+// resetDuringLoad reports whether the Guard recorded a driver reset within
+// its window of a leased load's failure (RES-G2). The reset stops the
+// engine through the holder after its record is made, so the record is read
+// as it stands, with no wait for a later one: a load that failed for its
+// own reason reads its own word at once.
+func (h *Host) resetDuringLoad() bool {
+	gpu := h.options.GPU
+	if gpu == nil {
+		return false
+	}
+	now, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, reset := gpu.Classify(now, time.Now())
+	return reset
+}
 
 type modelLoadFailure struct {
 	err   error
@@ -134,7 +151,10 @@ func (h *Host) ensureShared(ctx context.Context, name string, speculative bool) 
 				ensure = h.resources.EnsureSpeculative
 			}
 			err := ensure(owner, name, h.component(owner, name, model, &amount, &charged, &leased))
-			if err != nil && !speculative {
+			reset := err != nil && leased.Load() && h.resetDuringLoad()
+			if reset {
+				err = refuse(gpufault.WordReset, "the graphics driver reset while %s was loading; the next request loads it again once the driver settles", name)
+			} else if err != nil && !speculative {
 				// The context stays the model's or the person's; a load that
 				// did not fit offers the next smaller size (ruling BB §2).
 				err = h.offerSmallerContext(name, h.mapFailure(name, charged, err))
@@ -161,8 +181,10 @@ func (h *Host) ensureShared(ctx context.Context, name string, speculative bool) 
 			load.retry = retry
 			// The immutable Host is rebuilt for declaration/pin changes. A
 			// bounded retry keeps failed engine starts/readiness from repeatedly
-			// reacquiring the card. Pre-lease refusals can be retried at once.
-			if err != nil && leased.Load() && !retry {
+			// reacquiring the card. Pre-lease refusals can be retried at once,
+			// and so can a load a driver reset stopped: the Guard refuses
+			// gpu:resetting until the reset settles (RES-G4).
+			if err != nil && leased.Load() && !retry && !reset {
 				h.loadFailures[name] = modelLoadFailure{err: err, until: h.options.Now().Add(loadFailureRetry)}
 			} else if err == nil {
 				delete(h.loadFailures, name)
