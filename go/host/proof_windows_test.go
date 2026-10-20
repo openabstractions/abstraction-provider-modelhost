@@ -3,9 +3,13 @@
 package host
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -34,6 +38,12 @@ type promisePipe struct {
 
 func newPromisePipe(t *testing.T) *promisePipe {
 	t.Helper()
+	return newLoanPipe(t, &lend2.Loan{ID: "promise-loan", Parts: []lend2.Part{{Role: "weights", Digest: loanModel, Length: 4096, Delivery: lend2.DeliveryPromise}}})
+}
+
+// newLoanPipe watches loan's ended pipe, whose write end the test holds.
+func newLoanPipe(t *testing.T, loan *lend2.Loan) *promisePipe {
+	t.Helper()
 	var reader, writer windows.Handle
 	if err := windows.CreatePipe(&reader, &writer, nil, 0); err != nil {
 		t.Fatal(err)
@@ -41,7 +51,6 @@ func newPromisePipe(t *testing.T) *promisePipe {
 	pp := &promisePipe{proof: newLoanEnded(), writer: writer, lines: make(chan string, 8)}
 	t.Cleanup(func() { pp.exit() })
 	ended := int64(reader)
-	loan := &lend2.Loan{ID: "promise-loan", Parts: []lend2.Part{{Role: "weights", Digest: loanModel, Length: 4096, Delivery: lend2.DeliveryPromise}}}
 	pp.proof.watch(lend2.LendResult{Outcome: lend2.LendOutcomeLent, Loan: loan, Ended: &ended}, func(err error) { pp.lines <- err.Error() })
 	return pp
 }
@@ -152,6 +161,31 @@ func TestProofThenReturnOnOnePipe(t *testing.T) {
 	case line := <-pp.lines:
 		t.Fatalf("p and r wrote a second line %q", line)
 	default:
+	}
+}
+
+// A loan with proven false and no promise part, lent after its fill and
+// before its proof ended, holds Done like a promise: until its release byte.
+// u releases it as p does and logs one line; a loan with proven true holds
+// nothing.
+func TestAnUnprovenLoanHoldsDoneUntilItsReleaseByte(t *testing.T) {
+	device := []lend2.Part{{Role: "weights", Digest: loanModel, Length: 4096, Delivery: lend2.DeliveryDevice}}
+	if pp := newLoanPipe(t, &lend2.Loan{ID: "proven-loan", Proven: true, Parts: device}); pp.proof.pending() {
+		t.Fatal("a proven loan holds Done")
+	}
+	pp := newLoanPipe(t, &lend2.Loan{ID: "unproven-loan", Parts: device})
+	if !pp.proof.pending() {
+		t.Fatal("a loan with proven false and no promise part holds no Done")
+	}
+	pp.write(t, 'u')
+	if err := pp.proof.settle(t.Context()); err != nil {
+		t.Fatalf("after u the held terminal state settled with %v", err)
+	}
+	if line := pp.line(t); !strings.Contains(line, "released unproven") {
+		t.Fatalf("the reader wrote %q", line)
+	}
+	if pp.proof.pending() || pp.proof.Ended() {
+		t.Fatalf("after u: pending %v, ended %v; want released and still lent", pp.proof.pending(), pp.proof.Ended())
 	}
 }
 
@@ -461,10 +495,7 @@ func TestAnEngineTurnHoldsItsEndForTheProof(t *testing.T) {
 		t.Skip("C++ unavailable")
 	}
 	pp := newPromisePipe(t)
-	ch := chatEngineChannel(t)
-	if _, err := ch.Ready(t.Context()); err != nil {
-		t.Fatal(err)
-	}
+	ch := startChatEngine(t)
 	s := &ChatService{Context: t.Context(), Turn: ChatEngineTurn{Client: engine.ChatEngineClient{Channel: ch}, Model: "m", MaxTokens: 64, Proof: pp.proof}, Server: "modelhost"}
 	window, _ := s.GetHistoryWindow()
 	admission, _ := s.Start(wire.RequestV3{Identity: acceptance.RequestIdentity{Key: "k", HistoryEpoch: window.Window.HistoryEpoch},
@@ -622,5 +653,70 @@ func TestAToolCallCompletesOnlyAfterTheProof(t *testing.T) {
 				}
 			})
 		}
+	}
+	// chat@4 runs on the oa-engine path, its earlier message read from a
+	// stored list; the engine answers with text and one tool call.
+	if _, err := exec.LookPath("g++"); err != nil && os.Getenv("CXX") == "" {
+		t.Skip("C++ unavailable")
+	}
+	earlier := wire.ChatMessage{Role: wire.RoleUser, Parts: []wire.ChatInputPart{{Kind: wire.PartKindText, Text: "earlier"}}}
+	list := append(append([]byte("["), wire.EncodeChatMessageAt(&earlier, 1)...), ']')
+	sum := sha256.Sum256(list)
+	digest := "sha256:" + hex.EncodeToString(sum[:])
+	stored := func(_ context.Context, d string) (io.ReadCloser, error) {
+		if d != digest {
+			return nil, errStoreLacksContent
+		}
+		return io.NopCloser(bytes.NewReader(list)), nil
+	}
+	ch := startChatEngine(t)
+	for _, proof := range []byte{'p', 'd'} {
+		t.Run("chat@4 "+string(proof), func(t *testing.T) {
+			pp := newPromisePipe(t)
+			s := &ChatService{Context: t.Context(), Turn: ChatEngineTurn{Client: engine.ChatEngineClient{Channel: ch}, Model: "m", MaxTokens: 64, Proof: pp.proof, Stored: stored}, Server: "modelhost"}
+			window, _ := s.GetHistoryWindow()
+			admission, _ := s.V4().Start(wire.RequestV4{Identity: acceptance.RequestIdentity{Key: "k", HistoryEpoch: window.Window.HistoryEpoch, Attempt: 1},
+				Content: wire.ChatContentV4{MessageLists: []string{digest},
+					Messages: []wire.ChatMessage{{Role: wire.RoleUser, Parts: []wire.ChatInputPart{{Kind: wire.PartKindText, Text: "hi"}}}}}})
+			if admission.Outcome != wire.ChatStartOutcomeAccepted {
+				t.Fatalf("start: %+v", admission)
+			}
+			var events []wire.ChatEvent
+			read := func(waitMs int64, want func(wire.ChatEvent) bool) *wire.ChatEvent {
+				deadline := time.Now().Add(time.Duration(waitMs) * time.Millisecond)
+				for time.Now().Before(deadline) {
+					page, _ := s.Observe(admission.Request, int64(len(events)), 256, 65536, max(1, time.Until(deadline).Milliseconds()))
+					for _, e := range page.Events {
+						events = append(events, e)
+						if want(e) {
+							return &e
+						}
+					}
+				}
+				return nil
+			}
+			if read(testWait, isText) == nil {
+				t.Fatal("no text arrived while the proof was pending")
+			}
+			if end := read(300, isEnd); end != nil {
+				t.Fatalf("the turn ended %s before the proof", end.End.Outcome)
+			}
+			pp.write(t, proof)
+			end := read(testWait, isEnd)
+			calls := 0
+			for _, e := range events {
+				if e.Part != nil && e.Part.Kind == wire.ChatPartKindToolCall {
+					calls++
+				}
+			}
+			switch {
+			case end == nil:
+				t.Fatal("no end after the proof")
+			case proof == 'p' && (end.End.Outcome != wire.ChatResultOutcomeCompleted || calls != 1):
+				t.Fatalf("after p: %+v with %d tool calls, want completed with one", end.End, calls)
+			case proof == 'd' && (end.End.Outcome != wire.ChatResultOutcomeFailed || end.End.Cause != ProofFailed || calls != 0):
+				t.Fatalf("after d: %+v with %d tool calls, want failed %s with none", end.End, calls, ProofFailed)
+			}
+		})
 	}
 }

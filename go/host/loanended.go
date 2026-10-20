@@ -2,9 +2,10 @@ package host
 
 // A loan's end and its proof, as its lender tells them. The lender gives the caller of Lend the read end of the loan's ended pipe,
 // which the model host alone reads. One goroutine per loan blocks on it:
-//   - p: every promise part matched; the held terminal states are released
-//     and reading goes on;
-//   - d before p: the proof failed; the calls that read the loan's parts end
+//   - p or u on a loan with proven false: the loan was proven, trusted by
+//     its bound record, or released unproven; the held terminal states are
+//     released and reading goes on;
+//   - d before a release byte: the proof failed; the calls that read the loan's parts end
 //     failed, the engine stops at once, and what it computed is dropped;
 //   - any other cause byte: the loan ended; the engine stops at its request
 //     boundary;
@@ -17,7 +18,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -25,9 +25,13 @@ import (
 )
 
 // endedProven is the byte a lender writes on a loan's ended pipe, before
-// any cause, once every promise part of the loan matched its digest; it
-// ends nothing.
+// any cause, once every lent byte matched its digest or a bound record
+// trusts the file; it ends nothing.
 const endedProven = 'p'
+
+// endedUnproven is the byte a lender writes on a loan's ended pipe, before
+// any cause, once its proof stopped without a verdict; it ends nothing.
+const endedUnproven = 'u'
 
 // LoanEnded is the refusal word of a request on a model whose lender ended
 // its loan: the engine stops at that request, which reads unavailable.
@@ -39,7 +43,7 @@ const endedDamaged = 'd'
 
 // loanEnded is one launch's loans' end and proof: ended is set once any of
 // their lenders wrote a cause byte; the proof is pending while a loan with
-// a promise part has neither p nor an end, and failed once one wrote d
+// proven false has neither a release byte nor an end, and failed once one wrote d
 // before p.
 type loanEnded struct {
 	ended atomic.Bool
@@ -178,7 +182,7 @@ func (e *loanEnded) watch(result lend2.LendResult, log func(error)) {
 	promised := false
 	if result.Loan != nil {
 		id = result.Loan.ID
-		promised = slices.ContainsFunc(result.Loan.Parts, func(p lend2.Part) bool { return p.Delivery == lend2.DeliveryPromise })
+		promised = !result.Loan.Proven
 	}
 	// The count is taken before the engine starts, so no call on it begins
 	// before its proof is pending.
@@ -203,9 +207,12 @@ func (e *loanEnded) watch(result lend2.LendResult, log func(error)) {
 		for {
 			n, err := f.Read(b[:])
 			switch {
-			case n == 1 && b[0] == endedProven:
-				// The loan's promise parts all matched their digests; the
+			case n == 1 && (b[0] == endedProven || b[0] == endedUnproven):
+				// The loan was proven, trusted or released unproven; the
 				// pipe stays open for a later cause byte.
+				if promised && b[0] == endedUnproven {
+					log(fmt.Errorf("modelhost: loan %s was released unproven; the answers that waited for its proof end as they ended", id))
+				}
 				if promised {
 					promised = false
 					e.prove()

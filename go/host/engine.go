@@ -56,6 +56,10 @@ type Engine struct {
 	// no model file handle (storage CONTRACT.md STO-N4). A failed borrow
 	// launches on the model file, with one record.
 	Borrowing lend2.Lending
+	// Preparation marks a launch nobody asked for, such as a background
+	// warm-up: its loan asks the lender to give the holding up when the
+	// loan ends (give_up_after).
+	Preparation bool
 	// Ready is the readiness stall budget; first genuine load phases reset it.
 	// Zero reads DefaultReady.
 	Ready time.Duration
@@ -192,7 +196,7 @@ func (e Engine) present(ctx context.Context) error {
 	if err := e.configured(); err != nil {
 		return err
 	}
-	if err := e.Pin.fits("llama.cpp "+e.Pin.Release, e.gpuFamilies); err != nil {
+	if err := e.Pin.Fits("llama.cpp "+e.Pin.Release, e.gpuFamilies); err != nil {
 		return err
 	}
 	if err := e.Files.Check(ctx, e.tree()); err != nil {
@@ -219,7 +223,7 @@ func (e Engine) configured() error {
 	if e.Pin.Release == "" {
 		return fmt.Errorf("no reviewed llama.cpp release is pinned for %s/%s; this provider launches no other", runtime.GOOS, runtime.GOARCH)
 	}
-	if err := e.Pin.valid(); err != nil {
+	if err := e.Pin.Valid(); err != nil {
 		return err
 	}
 	if !identity.SamePathName(filepath.Base(e.Program), e.Pin.Program) {
@@ -234,7 +238,7 @@ func (e Engine) configured() error {
 // tree is the engine folder as enginefiles proves it.
 func (e Engine) tree() programfiles.Tree {
 	return programfiles.Tree{Name: "llama.cpp " + e.Pin.Release, Root: filepath.Dir(e.Program),
-		Manifest: e.Pin.manifest(), Record: e.Record}
+		Manifest: e.Pin.Manifest(), Record: e.Record}
 }
 
 // filesRefusal is the refusal of an engine folder the kit did not prove. A
@@ -264,6 +268,9 @@ type Process struct {
 	logger          *slog.Logger
 	owned           *engineproc.Process
 	loan            *engineLoan
+	// loanModel is the model the loan lends, as the lender names it; read
+	// under the host's engineMu.
+	loanModel string
 	// loadedBy and loadReason are what loaded this launch's model, for the
 	// model's row (router ResidentModel loaded_by and load_reason).
 	loadedBy, loadReason string
@@ -380,7 +387,7 @@ func (e Engine) start(modelPath, manifest, alias string, grant leaseGrant) (*Pro
 	if err := e.configured(); err != nil {
 		return nil, refuse(NoEngine, "%v", err)
 	}
-	if err := e.Pin.fits("llama.cpp "+e.Pin.Release, e.gpuFamilies); err != nil {
+	if err := e.Pin.Fits("llama.cpp "+e.Pin.Release, e.gpuFamilies); err != nil {
 		return nil, err
 	}
 	extra, err := EngineArguments(e.Arguments)
@@ -600,6 +607,7 @@ func (e Engine) start(modelPath, manifest, alias string, grant leaseGrant) (*Pro
 	if lent != nil {
 		lent.closeCopies()
 		p.loan = lent
+		p.loanModel = manifest
 	}
 	p.loadedBy, p.loadReason = loadedBy(lent, borrowErr)
 	e.record("model loaded", slog.String("model", alias), slog.String("by", p.loadedBy), slog.String("reason", p.loadReason))

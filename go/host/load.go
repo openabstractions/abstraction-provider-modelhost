@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"errors"
+	"fmt"
 	"github.com/openabstractions/abstraction-resource/go/gpufault"
 	"github.com/openabstractions/abstraction-resource/go/holder"
 	"sync/atomic"
@@ -104,6 +105,15 @@ func (h *Host) ensureShared(ctx context.Context, name string, speculative bool) 
 		h.resources.Unload(name, "its lender ended its loan")
 		return "", refuse(LoanEnded, "the lender of %s ended its loan; the next request loads it again", name)
 	}
+	// A request for the model a preparation loads takes its engine over; a
+	// request for another model stops the preparation, which unloads.
+	if !speculative {
+		if h.preparing(name) {
+			h.cancelPrepare(errPrepareTakenOver)
+		} else {
+			h.cancelPrepare(fmt.Errorf("%w: a request for another model", errPrepareCancelled))
+		}
+	}
 	// A request waits here while the model yields at its request boundary
 	// (resource RES-L3); a preload never waits behind a yield.
 	if !speculative {
@@ -194,10 +204,14 @@ func (h *Host) ensureShared(ctx context.Context, name string, speculative bool) 
 			// reacquiring the card. Pre-lease refusals can be retried at once,
 			// and so can a load a driver reset stopped: the Guard refuses
 			// gpu:resetting until the reset settles (RES-G4).
-			if err != nil && leased.Load() && !retry && !reset {
+			// A preparation's failed load refuses no person's request.
+			if err != nil && leased.Load() && !retry && !reset && !(speculative && h.preparing(name)) {
 				h.loadFailures[name] = modelLoadFailure{err: err, until: h.options.Now().Add(loadFailureRetry)}
 			} else if err == nil {
 				delete(h.loadFailures, name)
+				if !speculative {
+					h.loadWG.Go(func() { h.recordUse(name) })
+				}
 			}
 			pair := h.loads[name]
 			pair[standing] = nil

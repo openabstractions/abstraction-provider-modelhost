@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/openabstractions/abstraction-facade/go/programfiles"
 	inference "github.com/openabstractions/abstraction-inference/go/abstraction/inference/engine"
@@ -69,7 +71,7 @@ func (e *IPCEngine) startOnChannel(hold *programfiles.Hold) (holder.Owned, error
 		slog.String("binding", "oa-engine"), slog.String("args.private", fmt.Sprintf("%q", args)))
 	recordEngine(e.opts.Logger, "engine network", slog.String("engine", p.Name()), slog.String("deny", "sampled"), slog.String("reason", ipcSampled))
 	process, err := engineproc.Start(engineproc.Spec{Program: program, Args: args, Env: sortedEnvironment(append(env, h.Environment()...)),
-		Log: newEngineLog(e.opts.Logger, program), MemoryLimit: e.opts.MemoryLimit, Inherit: append(h.Inherit(), lent.inherit...), Files: h.Files(),
+		Log: newEngineLog(e.opts.Logger, program), MemoryLimit: e.opts.MemoryLimit, Inherit: append(h.Inherit(), lent.inherit...),
 		Engine: p.Name(), Model: p.Name(), Provider: "modelhost", Exited: e.opts.Exited})
 	lent.handOver(err == nil)
 	lent.closeCopies()
@@ -78,9 +80,25 @@ func (e *IPCEngine) startOnChannel(hold *programfiles.Hold) (holder.Owned, error
 		e.report(errors.Join(handedErr, h.Close(), hold.Release()))
 		return nil, refuse(NoEngine, "the engine package %s did not start: %v", p.Name(), err)
 	}
-	ch := h.Channel(enginechannel.Options{})
-	ctx, cancel := context.WithCancel(e.opts.Context)
 	owned := &engineproc.Owned{Name: p.Name(), Process: process}
+	// An engine that stops reading its channel holds its model: it is
+	// logged, stopped by the PID it was started with, and its open calls
+	// end engine:not_reading. Its exit ends this launch, so the next call
+	// loads the model again.
+	model := e.opts.Parts["weights"].Model
+	if e.opts.Set != "" {
+		model = e.opts.Set
+	}
+	ch := h.Channel(enginechannel.Options{Idle: e.opts.IOIdle, Stalled: func(s enginechannel.Stall) {
+		recordEngine(e.opts.Logger, "engine not reading", slog.String("engine", p.Name()), slog.String("model", model),
+			slog.Int("pid", owned.PID()), slog.String("frame", s.Kind.String()), slog.Int64("call", s.Request), slog.Duration("idle", s.Idle))
+		owned.Stop()
+	}, Overrun: func(request int64) {
+		// The engine's own job is to honour cancel; its call keeps running.
+		recordEngine(e.opts.Logger, "engine call past its cancel", slog.String("engine", p.Name()), slog.String("model", model),
+			slog.Int("pid", owned.PID()), slog.Int64("call", request), slog.Duration("after", e.opts.IOIdle))
+	}})
+	ctx, cancel := context.WithCancel(e.opts.Context)
 	launch := &ipcLaunch{Owned: owned, process: process, cleaned: make(chan struct{}), ended: lent.ended}
 	if handedErr != nil {
 		launch.startErr = refuse(Unavailable, "closing the launcher's end of the engine channel: %v", handedErr)
@@ -88,7 +106,13 @@ func (e *IPCEngine) startOnChannel(hold *programfiles.Hold) (holder.Owned, error
 		owned.ReadyWithin = e.opts.Ready
 		// A turn nobody observes within one relayed call's bound has lost
 		// its caller.
-		chat := &ChatService{Context: ctx, Idle: e.opts.CallTimeout, Turn: ChatEngineTurn{Client: inference.ChatEngineClient{Channel: ch}, Model: p.Name(), Proof: lent.ended}, Server: "modelhost"}
+		chat := engineChat(ctx, e.opts.CallTimeout, ch, p.Name(), e.opts.Stored, lent.ended)
+		chat.Turn.Waiting = func(digest string, waited time.Duration) {
+			recordEngine(e.opts.Logger, "chat turn waits for a free store handle", slog.String("engine", p.Name()), slog.String("list", digest), slog.Duration("waited", waited))
+		}
+		chat.Failed = func(err error) {
+			recordEngine(e.opts.Logger, "chat turn failed", slog.String("engine", p.Name()), slog.String("model", model), slog.String("cause", err.Error()))
+		}
 		owned.Probe = func(probe context.Context) (bool, error) { return e.loadOnChannel(probe, launch, ch, handle, chat) }
 		owned.Sockets = func() error { return enginelaunch.CheckSocketOnly(nil, process.Contains()) }
 		owned.SocketWord = EngineNetworkSocket
@@ -130,9 +154,11 @@ func (e *IPCEngine) loadOnChannel(probe context.Context, launch *ipcLaunch, ch *
 				return false, refuse(NoEngine, "the engine package %s does not serve %s ready", p.Name(), contract)
 			}
 		}
-		if _, err := (base.BaseClient{Channel: ch}).Load(ready, &base.Load{Model: p.Name()}, handle); err != nil {
+		loadedModel, err := (base.BaseClient{Channel: ch}).Load(ready, &base.Load{Model: p.Name()}, handle)
+		if err != nil {
 			return false, refuse(NoEngine, "the engine package %s did not load its model: %v", p.Name(), err)
 		}
+		chat.Turn.Counts = NewListCounts(listCountsLimit(loadedModel))
 		e.mu.Lock()
 		launch.loaded = true
 		e.mu.Unlock()
@@ -146,4 +172,10 @@ func (e *IPCEngine) loadOnChannel(probe context.Context, launch *ipcLaunch, ch *
 	launch.chat = chat
 	e.mu.Unlock()
 	return true, nil
+}
+
+// engineChat is the chat service of one loaded engine: its turns share one
+// ListCounts and the process's content budget.
+func engineChat(ctx context.Context, idle time.Duration, ch *enginechannel.Channel, model string, stored func(context.Context, string) (io.ReadCloser, error), proof *loanEnded) *ChatService {
+	return &ChatService{Context: ctx, Idle: idle, Turn: ChatEngineTurn{Client: inference.ChatEngineClient{Channel: ch}, Model: model, Proof: proof, Stored: stored, Counts: NewListCounts(listCountsLimit(nil))}, Server: "modelhost"}
 }

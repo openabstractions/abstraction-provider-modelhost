@@ -96,18 +96,6 @@ type VideoEngine struct {
 	exited func(EngineExit)
 }
 
-// A VideoBuild is OA's own sd-server build as modelhostd installed it: the
-// stable-diffusion.cpp-oa-vulkan package (adopters/sdcpp), binding
-// http-inherited, kit sdcpp (provider kit KIT-PK2).
-type VideoBuild struct {
-	// Program is the absolute path of the installed sd-server.
-	Program string
-	// Pin is the package's build for this platform (PinnedOAVideoEngine).
-	Pin EnginePin
-	// Record is the installed folder's metadata record (INF-F2).
-	Record string
-}
-
 // videoBuild is the sd-server build one launch runs.
 type videoBuild struct {
 	program, record string
@@ -121,7 +109,7 @@ type videoBuild struct {
 
 func (b videoBuild) tree() programfiles.Tree {
 	return programfiles.Tree{Name: "stable-diffusion.cpp " + b.pin.Release, Root: filepath.Dir(b.program),
-		Manifest: b.pin.manifest(), Record: b.record}
+		Manifest: b.pin.Manifest(), Record: b.record}
 }
 
 // binding is the build's binding kind by its wire word.
@@ -146,7 +134,7 @@ func (b videoBuild) configured() error {
 	if b.pin.Release == "" {
 		return fmt.Errorf("no reviewed stable-diffusion.cpp release is pinned for %s/%s; this provider launches no other", runtime.GOOS, runtime.GOARCH)
 	}
-	if err := b.pin.valid(); err != nil {
+	if err := b.pin.Valid(); err != nil {
 		return err
 	}
 	if !identity.SamePathName(filepath.Base(b.program), b.pin.Program) {
@@ -176,7 +164,7 @@ func (e VideoEngine) build(ctx context.Context) (videoBuild, error) {
 	if err := b.configured(); err != nil {
 		return e.publisher(), err
 	}
-	if err := b.pin.fits("stable-diffusion.cpp "+b.pin.Release, e.gpuFamilies); err != nil {
+	if err := b.pin.Fits("stable-diffusion.cpp "+b.pin.Release, e.gpuFamilies); err != nil {
 		return e.publisher(), err
 	}
 	if e.Files == nil {
@@ -200,7 +188,7 @@ func (e VideoEngine) memoryLimit() uint64 {
 // configured reports a video engine configuration without its model set,
 // places record or verifier; each build checks its own program.
 func (e VideoEngine) configured() error {
-	if err := e.Set.valid(); err != nil {
+	if err := e.Set.Valid(); err != nil {
 		return err
 	}
 	if !filepath.IsAbs(e.Places) || !filepath.IsAbs(e.ModelRecord) {
@@ -239,7 +227,7 @@ func (e VideoEngine) present(ctx context.Context) error {
 		if err := b.configured(); err != nil {
 			return err
 		}
-		if err := b.pin.fits("stable-diffusion.cpp "+b.pin.Release, e.gpuFamilies); err != nil {
+		if err := b.pin.Fits("stable-diffusion.cpp "+b.pin.Release, e.gpuFamilies); err != nil {
 			return err
 		}
 		if err := e.Files.Check(ctx, b.tree()); err != nil {
@@ -340,26 +328,6 @@ func (e VideoEngine) arguments(port int, endpoint string, where map[string]strin
 	return a.Build()
 }
 
-// withSwitches turns on every switch set carries in a; a person's own
-// switches and values stay. A model set passes switches alone: one that
-// carries a valued option is refused rather than dropped.
-func withSwitches(a, set sdcpp.Args) (sdcpp.Args, error) {
-	if set.MaxVRAM != "" || set.Backend != "" || set.Threads != 0 || set.VAETileSize != "" {
-		return sdcpp.Args{}, fmt.Errorf("the model set's options carry a valued option; a set passes switches only")
-	}
-	a.FlashAttention = a.FlashAttention || set.FlashAttention
-	a.DiffusionFlashAttention = a.DiffusionFlashAttention || set.DiffusionFlashAttention
-	a.DiffusionConvDirect = a.DiffusionConvDirect || set.DiffusionConvDirect
-	a.VAEConvDirect = a.VAEConvDirect || set.VAEConvDirect
-	a.OffloadToCPU = a.OffloadToCPU || set.OffloadToCPU
-	a.AutoFit = a.AutoFit || set.AutoFit
-	a.VAETiling = a.VAETiling || set.VAETiling
-	a.TemporalTiling = a.TemporalTiling || set.TemporalTiling
-	a.Verbose = a.Verbose || set.Verbose
-	a.Color = a.Color || set.Color
-	return a, nil
-}
-
 // videoEnvironmentNames are the engine environment's names: the clean
 // environment's, with no key; sd-server has none.
 func checkVideoEnvironment(env []string) error {
@@ -392,7 +360,7 @@ func (e VideoEngine) start(b videoBuild, port int, why error) (*Process, error) 
 	if err := b.configured(); err != nil {
 		return nil, refuse(NoEngine, "%v", err)
 	}
-	if err := b.pin.fits("stable-diffusion.cpp "+b.pin.Release, e.gpuFamilies); err != nil {
+	if err := b.pin.Fits("stable-diffusion.cpp "+b.pin.Release, e.gpuFamilies); err != nil {
 		return nil, err
 	}
 	placed, _, err := e.placed()

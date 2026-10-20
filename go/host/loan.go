@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	facade "github.com/openabstractions/abstraction-facade/go/abstraction/facade"
 	"github.com/openabstractions/abstraction-facade/go/programfiles"
 	identity "github.com/openabstractions/abstraction-identity"
 	"github.com/openabstractions/abstraction-identity/listen"
@@ -27,8 +28,55 @@ func ResidencyBorrowing(endpoint, program string, timeout time.Duration) (lend2.
 	if err != nil {
 		return nil, err
 	}
-	return lend2.NewLendingClient(listen.FrameClient{Endpoint: endpoint, Timeout: timeout, MaxFrame: residency.MaxFrameBytes,
-		Server: &listen.ServerExpectation{Principal: principal, Program: identity.CanonicalProgramPath(program)}}), nil
+	frames := listen.FrameClient{Endpoint: endpoint, Timeout: timeout, MaxFrame: residency.MaxFrameBytes,
+		Server: &listen.ServerExpectation{Principal: principal, Program: identity.CanonicalProgramPath(program)}}
+	return residencyLending{LendingClient: lend2.NewLendingClient(frames), describe: func(ctx context.Context) (facade.Description, error) {
+		if ctx == nil {
+			return facade.NewEndpointClient(frames).Describe()
+		}
+		return facade.NewEndpointClient(frames.WithContext(ctx)).Describe()
+	}}, nil
+}
+
+// residencyLending is the lender's lend@2 client. Before a Lend with
+// give_up_after it asks the lender's Describe whether it takes that
+// argument.
+type residencyLending struct {
+	*lend2.LendingClient
+	ctx      context.Context
+	describe func(context.Context) (facade.Description, error)
+}
+
+// ContextLending is the client that sends each call, Describe included,
+// under ctx.
+func (r residencyLending) ContextLending(ctx context.Context) lend2.Lending {
+	return residencyLending{LendingClient: r.LendingClient.WithContext(ctx), ctx: ctx, describe: r.describe}
+}
+
+// LendWithGiveUpAfter lends with give_up_after when the lender's Describe
+// lists it; an older lender answers unknown_field.
+func (r residencyLending) LendWithGiveUpAfter(store, object, program string, accepts []lend2.Delivery, devices []lend2.DeviceHandle, resourceLease string, giveUpAfter *bool) (lend2.LendResult, error) {
+	d, err := r.describe(r.ctx)
+	if err != nil {
+		return lend2.LendResult{}, lend2.DispatchError("unknown_field")
+	}
+	return r.LendingClient.WithDescription(lendDescription(d)).LendWithGiveUpAfter(store, object, program, accepts, devices, resourceLease, giveUpAfter)
+}
+
+// lendDescription is d in lend@2's words, as WithDescription reads it.
+func lendDescription(d facade.Description) lend2.EndpointDescription {
+	out := lend2.EndpointDescription{Program: d.Program, Version: d.Version}
+	if d.Outcome == facade.DescriptionOutcomeDescribed {
+		out.Outcome = lend2.EndpointDescriptionOutcomeDescribed
+	}
+	for _, s := range d.Services {
+		state := lend2.EndpointServiceState{Service: s.Contract, Reason: s.Why, Guarantees: s.Guarantees, Capabilities: s.Capabilities}
+		if s.Readiness == facade.ServiceReadinessReady {
+			state.Readiness = lend2.EndpointServiceReadinessReady
+		}
+		out.Services = append(out.Services, state)
+	}
+	return out
 }
 
 // engineLoan is one loan made for one launch: the encoded Loan the engine
@@ -141,6 +189,16 @@ func (e Engine) borrow(model, alias, lease string) (*engineLoan, error) {
 	}
 	lender := e.Borrowing
 	if dated, ok := lender.(interface {
+		ContextLending(context.Context) lend2.Lending
+	}); ok && e.loadCtx != nil {
+		ctx := e.loadCtx
+		if _, ok := ctx.Deadline(); !ok {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, cmp.Or(e.Ready, DefaultReady))
+			defer cancel()
+		}
+		lender = dated.ContextLending(ctx)
+	} else if dated, ok := lender.(interface {
 		WithContext(context.Context) *lend2.LendingClient
 	}); ok && e.loadCtx != nil {
 		// The borrow waits for the lender's fill as long as the load's
@@ -162,7 +220,7 @@ func (e Engine) borrow(model, alias, lease string) (*engineLoan, error) {
 	if e.Pin.Promise {
 		accepts = []lend2.Delivery{lend2.DeliveryMapping, lend2.DeliveryPromise, lend2.DeliveryDevice}
 	}
-	result, err := lender.Lend("", model, launch, accepts, []lend2.DeviceHandle{lend2.DeviceHandleVkNt}, lease)
+	result, err := lendFor(lender, e.Preparation, model, launch, accepts, lease)
 	if err != nil {
 		return nil, fmt.Errorf("modelhost: borrow %s: %w", model, err)
 	}
@@ -236,4 +294,22 @@ func (e Engine) logEnded(err error) {
 	if e.report != nil {
 		e.report(err)
 	}
+}
+
+// lendFor lends model for launch. A preparation's loan carries
+// give_up_after; a lender older than that argument lends it as any other,
+// and keeps the holding.
+func lendFor(lender lend2.Lending, preparation bool, model, launch string, accepts []lend2.Delivery, lease string) (lend2.LendResult, error) {
+	devices := []lend2.DeviceHandle{lend2.DeviceHandleVkNt}
+	if flagged, ok := lender.(interface {
+		LendWithGiveUpAfter(string, string, string, []lend2.Delivery, []lend2.DeviceHandle, string, *bool) (lend2.LendResult, error)
+	}); ok && preparation {
+		yes := true
+		result, err := flagged.LendWithGiveUpAfter("", model, launch, accepts, devices, lease, &yes)
+		var dispatch lend2.DispatchError
+		if !errors.As(err, &dispatch) || dispatch != "unknown_field" {
+			return result, err
+		}
+	}
+	return lender.Lend("", model, launch, accepts, devices, lease)
 }

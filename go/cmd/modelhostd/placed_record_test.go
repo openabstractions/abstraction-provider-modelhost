@@ -32,7 +32,7 @@ func TestModelsInstallRecordsPlacedVideoFiles(t *testing.T) {
 	if store == "" {
 		t.Skip("no model store on this platform's test environment")
 	}
-	catalogue, err := modelpack.OpenCatalogue(modelpack.CatalogueOptions{Dir: modelpack.Folders(store).Catalogue})
+	catalogue, err := modelpack.OpenCatalogue(modelpack.CatalogueOptions{Context: t.Context(), Dir: modelpack.Folders(store).Catalogue})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,13 +44,13 @@ func TestModelsInstallRecordsPlacedVideoFiles(t *testing.T) {
 	}
 	set := host.ModelSet{Name: "test", Modality: "video", Files: []host.VideoModelFile{{Name: "video.gguf", Size: int64(len(data)), SHA256: hex.EncodeToString(sum[:])}}}
 	var errs bytes.Buffer
-	recordPlacedVideo(set, map[string]string{"video.gguf": path}, getenv, &errs)
+	recordPlacedVideo(t.Context(), set, map[string]string{"video.gguf": path}, getenv, &errs)
 	e, ok := catalogue.Lookup("sha256:" + hex.EncodeToString(sum[:]))
 	if !ok || !e.PathReaders || len(e.Representations) != 1 || e.Representations[0].Path != path {
 		t.Fatalf("entry %+v (%v); stderr %q", e, ok, errs.String())
 	}
 	errs.Reset()
-	recordPlacedVideo(set, map[string]string{"video.gguf": path}, noEnv, &errs)
+	recordPlacedVideo(t.Context(), set, map[string]string{"video.gguf": path}, noEnv, &errs)
 	if errs.Len() == 0 {
 		t.Fatal("no line for a missing store")
 	}

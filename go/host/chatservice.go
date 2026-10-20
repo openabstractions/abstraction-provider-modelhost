@@ -11,6 +11,7 @@ import (
 	"time"
 
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
+	"github.com/openabstractions/abstraction-inference/go/chatversion"
 	"github.com/openabstractions/abstraction-job/go/abstraction/job/acceptance"
 )
 
@@ -40,6 +41,8 @@ type ChatService struct {
 	Turn ChatEngineTurn
 	// Server names this provider in an admission.
 	Server string
+	// Failed receives the cause of each turn that ends engine:request.
+	Failed func(error)
 
 	once    sync.Once
 	epoch   string
@@ -60,7 +63,7 @@ type chatOp struct {
 	// body is the SHA-256 of the request without its identity.
 	body [sha256.Size]byte
 	// content is dropped when the turn ends, and release ends its count.
-	content wire.ChatContent
+	content wire.ChatContentV4
 	release func()
 	events  []wire.ChatEvent
 	// bytes is the part text events holds.
@@ -114,8 +117,16 @@ func (s *ChatService) GetHistoryWindow() (wire.ChatHistoryRead, error) {
 // Start admits request, or answers the admission an equal request with the
 // same key and attempt already has.
 func (s *ChatService) Start(request wire.RequestV3) (wire.ChatAdmission, error) {
-	return s.start(request, func() func() { return func() {} })
+	return heldChat{s, noHold}.Start(request)
 }
+
+// V4 is this service as chat@4: the same operations, started from a chat@4
+// request.
+func (s *ChatService) V4() wire.ChatV4 {
+	return heldChatV4{heldChat{s, noHold}}
+}
+
+func noHold() func() { return func() {} }
 
 // Holding is this service for one call whose large request is counted: an
 // accepted turn takes the count over with keep and ends it with its content.
@@ -123,16 +134,32 @@ func (s *ChatService) Holding(keep func() (release func())) wire.ChatV3 {
 	return heldChat{s, keep}
 }
 
+// HoldingV4 is Holding for a chat@4 call.
+func (s *ChatService) HoldingV4(keep func() (release func())) wire.ChatV4 {
+	return heldChatV4{heldChat{s, keep}}
+}
+
 type heldChat struct {
 	*ChatService
 	keep func() func()
 }
 
+// Start reads a chat@3 request as chat@4 spells it; a text by digest stays
+// invalid in chat@3.
 func (h heldChat) Start(request wire.RequestV3) (wire.ChatAdmission, error) {
+	if chatversion.TextByDigest(request.Content.Messages) {
+		return wire.ChatAdmission{Outcome: wire.ChatStartOutcomeInvalid, Reason: "part:text"}, nil
+	}
+	return h.start(chatversion.Up(request), h.keep)
+}
+
+type heldChatV4 struct{ heldChat }
+
+func (h heldChatV4) Start(request wire.RequestV4) (wire.ChatAdmission, error) {
 	return h.start(request, h.keep)
 }
 
-func (s *ChatService) start(request wire.RequestV3, keep func() func()) (wire.ChatAdmission, error) {
+func (s *ChatService) start(request wire.RequestV4, keep func() func()) (wire.ChatAdmission, error) {
 	s.init()
 	refuse := func(outcome wire.ChatStartOutcome, reason string) (wire.ChatAdmission, error) {
 		return wire.ChatAdmission{Outcome: outcome, Reason: reason}, nil
@@ -144,23 +171,23 @@ func (s *ChatService) start(request wire.RequestV3, keep func() func()) (wire.Ch
 		return refuse(wire.ChatStartOutcomeUnavailable, "selection:unavailable")
 	case request.ModelRef != "":
 		return refuse(wire.ChatStartOutcomeUnsupported, "model_ref")
-	case len(request.Content.Messages) == 0:
-		return refuse(wire.ChatStartOutcomeInvalid, "messages")
+	case len(request.Content.Messages) == 0 && len(request.Content.MessageLists) == 0:
+		return refuse(wire.ChatStartOutcomeInvalid, "messages:none")
 	case len(request.Content.RequiredExtensions) > 0:
 		return refuse(wire.ChatStartOutcomeUnsupported, "extension:"+request.Content.RequiredExtensions[0])
 	}
-	if _, _, _, _, err := s.Turn.request(request.Content); errors.Is(err, errToolCallTooLarge) {
-		return refuse(wire.ChatStartOutcomeUnsupported, toolCallTooLarge)
-	} else if err != nil {
+	switch err := s.Turn.check(s.Context, request.Content); {
+	case errors.Is(err, errStoredUnknown):
+		return refuse(wire.ChatStartOutcomeInvalid, "content:unknown")
+	case errors.Is(err, errStoredUnavailable):
+		return refuse(wire.ChatStartOutcomeUnavailable, "content:unavailable")
+	case err != nil:
 		return refuse(wire.ChatStartOutcomeUnsupported, "engine:request")
 	}
-	unbound := request
-	unbound.Identity = acceptance.RequestIdentity{}
-	encoded, err := wire.ToJSON(unbound)
+	body, err := requestBody(request)
 	if err != nil {
 		return refuse(wire.ChatStartOutcomeInvalid, "request")
 	}
-	body := sha256.Sum256(encoded)
 	key := request.Identity.Key + "\n" + strconv.FormatInt(request.Identity.Attempt, 10)
 	model := request.Target.Model
 	if model == "" {
@@ -294,12 +321,18 @@ func (s *ChatService) work() {
 		result, err := s.Turn.Run(op.ctx, op.content, func(e wire.ChatEvent) error { return s.push(op, e) })
 		if err != nil && !errors.Is(err, errChatRetained) {
 			result = wire.ChatResult{Outcome: wire.ChatResultOutcomeFailed, Cause: "engine:request"}
+			if errors.Is(err, errStoredUnavailable) {
+				result.Cause = "content:unavailable"
+			}
+			if s.Failed != nil {
+				s.Failed(err)
+			}
 			//unchecked: a failed push leaves the end unrecorded, and ended below still closes the operation
 			_ = s.push(op, wire.ChatEvent{Kind: wire.ChatEventKindEnd, End: &result})
 		}
 		s.mu.Lock()
 		op.ended, op.outcome = true, result.Outcome
-		op.content = wire.ChatContent{}
+		op.content = wire.ChatContentV4{}
 		op.release()
 		if op.idle != nil {
 			op.idle.Stop()
@@ -340,4 +373,35 @@ func (s *ChatService) push(op *chatOp, e wire.ChatEvent) error {
 func (s *ChatService) wake() {
 	close(s.changed)
 	s.changed = make(chan struct{})
+}
+
+// requestBody is the SHA-256 of request without its identity, hashed one
+// message and one tool at a time so no encoding of the whole request is
+// held: the request with its first message and no tools, then each tool and
+// each later message, each closed by a newline, which no encoding holds
+// outside a string. The digest never leaves this process: it matches a
+// retried Start against the operation its key names, and no record keeps it.
+func requestBody(request wire.RequestV4) ([sha256.Size]byte, error) {
+	rest := request
+	rest.Identity = acceptance.RequestIdentity{}
+	rest.Content.Messages, rest.Content.Tools = request.Content.Messages[:min(1, len(request.Content.Messages))], nil
+	head, err := wire.ToJSON(rest)
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	h := sha256.New()
+	h.Write(head)
+	h.Write([]byte{'\n'})
+	for i := range request.Content.Tools {
+		h.Write(wire.EncodeChatToolAt(&request.Content.Tools[i], 1))
+		h.Write([]byte{'\n'})
+	}
+	h.Write([]byte{'\n'})
+	for i := 1; i < len(request.Content.Messages); i++ {
+		h.Write(wire.EncodeChatMessageAt(&request.Content.Messages[i], 1))
+		h.Write([]byte{'\n'})
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return sum, nil
 }

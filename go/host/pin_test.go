@@ -89,7 +89,7 @@ func TestBareContentDigestGrammar(t *testing.T) {
 	for _, value := range []string{good, "", good[:63], good + "a", strings.ToUpper(good), strings.Repeat("g", 64), "sha256:" + good, " " + good} {
 		pin := EnginePin{Release: "test", Program: "engine.exe", Files: []programfiles.File{{Path: "engine.exe", Size: 1, SHA256: good}}}
 		pin.Bundle.Name, pin.Bundle.Size, pin.Bundle.SHA256 = "bundle.zip", 1, value
-		err := pin.valid()
+		err := pin.Valid()
 		if (err == nil) != (value == good) {
 			t.Fatalf("bundle content digest %q: %v", value, err)
 		}
@@ -221,7 +221,7 @@ func TestThePinnedReleaseIsTheReviewedB13122(t *testing.T) {
 	if !ok || linux.Release != "b13171-oa.3" || linux.Review != "research/security-reviews/llama.cpp-b13171-linux-cpu-x64.md" {
 		t.Fatalf("linux/amd64 pin = %+v, %v", linux.Release, ok)
 	}
-	if err := linux.valid(); err != nil {
+	if err := linux.Valid(); err != nil {
 		t.Fatal(err)
 	}
 	for _, platform := range [][2]string{{"darwin", "arm64"}, {"windows", "arm64"}} {
@@ -229,7 +229,7 @@ func TestThePinnedReleaseIsTheReviewedB13122(t *testing.T) {
 			t.Fatalf("%s/%s has a pin and no review", platform[0], platform[1])
 		}
 	}
-	if err := pin.valid(); err != nil {
+	if err := pin.Valid(); err != nil {
 		t.Fatal(err)
 	}
 	// The archive is OA's build ZIP: the programs, libraries and licence text
@@ -674,7 +674,7 @@ func TestThePinCarriesTheVisualCppRuntimeAppLocally(t *testing.T) {
 		t.Fatalf("runtime pin %+v", pin.Runtime)
 	}
 	folder := map[string]bool{}
-	for _, f := range pin.manifest().Files {
+	for _, f := range pin.Manifest().Files {
 		folder[f.Path] = true
 	}
 	if len(folder) != len(pin.Files)+len(pin.Runtime.Files) || !folder["vcruntime140.dll"] {
@@ -686,7 +686,7 @@ func TestThePinCarriesTheVisualCppRuntimeAppLocally(t *testing.T) {
 	}
 	broken := pin
 	broken.Runtime.Name = ""
-	if err := broken.valid(); err == nil {
+	if err := broken.Valid(); err == nil {
 		t.Fatal("a runtime with no redistributable name is valid")
 	}
 }

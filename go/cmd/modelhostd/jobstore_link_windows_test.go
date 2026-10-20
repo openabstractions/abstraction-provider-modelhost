@@ -14,6 +14,7 @@ import (
 	"github.com/openabstractions/abstraction-provider-kit/go/modelplace"
 
 	"github.com/openabstractions/abstraction-provider-modelhost/go/host"
+	"github.com/openabstractions/abstraction-provider-modelhost/go/reviewed"
 )
 
 // stageFromJobStore registers a stand-in sd-server set whose files the job
@@ -23,8 +24,8 @@ import (
 // root. args are the models install arguments without --job-store.
 func stageFromJobStore(t *testing.T, extra bool) (from string, getenv func(string) string, args []string) {
 	t.Helper()
-	saved := host.ModelSets
-	t.Cleanup(func() { host.ModelSets = saved })
+	saved := reviewed.ModelSets
+	t.Cleanup(func() { reviewed.ModelSets = saved })
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -65,7 +66,7 @@ func stageFromJobStore(t *testing.T, extra bool) (from string, getenv func(strin
 		sum := sha256.Sum256(data)
 		set.Files[i].Size, set.Files[i].SHA256, set.Files[i].GitBlobSHA1 = int64(len(data)), hex.EncodeToString(sum[:]), ""
 	}
-	host.ModelSets = append(append([]host.ModelSet(nil), saved...), set)
+	reviewed.ModelSets = append(append([]host.ModelSet(nil), saved...), set)
 	args = []string{"models", "install", "--kind", "sdcpp", "--set", set.Name, "--from", from, "--models-root", root,
 		"--home", filepath.Join(base, "home"), "--state", state}
 	return from, getenv, args

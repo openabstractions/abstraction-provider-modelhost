@@ -25,10 +25,14 @@ import (
 	lend2 "github.com/openabstractions/abstraction-storage/go/abstraction/storage/lend2"
 )
 
+// DefaultIOIdle is identity's ipc_io_idle_ms: a write to an engine that
+// moves no byte for this long marks the engine stuck.
+const DefaultIOIdle = listen.DefaultIOIdle
+
 // An IPCPackage is an engine package whose binding is oa-ipc (architect
 // ruling 47, choices 14 and 16): its engine serves the contracts in serves
 // over OA's frame protocol on the endpoint it inherits, oa-endpoint:<N>, and
-// opens no port. Modelhost launches it from its manifest (KIT-PK4). A
+// opens no port. Modelhost launches it from its manifest. A
 // package whose binding is oa-engine serves the engine base and its types on
 // the channel its launcher hands it, and modelhost serves each type's app
 // contract.
@@ -113,8 +117,8 @@ func (p *IPCPackage) OnChannel() bool {
 	return p.Manifest.Binding.Kind == engine.EngineBindingKindOAEngine
 }
 
-// appContracts is the app contract modelhost serves for each engine type.
-var appContracts = map[string]string{"abstraction.inference/chat-engine@1": "abstraction.inference/chat@3"}
+// appContracts are the app contracts modelhost serves for each engine type.
+var appContracts = map[string][]string{"abstraction.inference/chat-engine@1": {"abstraction.inference/chat@3", "abstraction.inference/chat@4"}}
 
 // Contracts are the contracts callers reach through the package: serves of
 // an oa-ipc package, and each engine type's app contract of an oa-engine
@@ -125,9 +129,7 @@ func (p *IPCPackage) Contracts() []string {
 	}
 	var out []string
 	for _, contract := range p.Manifest.Serves {
-		if app, ok := appContracts[contract]; ok {
-			out = append(out, app)
-		}
+		out = append(out, appContracts[contract]...)
 	}
 	return out
 }
@@ -248,8 +250,8 @@ func (p *IPCPackage) arguments(endpoint string, parts, options map[string]string
 }
 
 // InstallRoot is the folder of a provider state folder that this platform's
-// build is installed in, packages/<name>/<release>/<build>
-// (MODELHOST-P1). The installed program is Pin.Program under it.
+// build is installed in, packages/<name>/<release>/<build>.
+// The installed program is Pin.Program under it.
 func (p *IPCPackage) InstallRoot(state string) string {
 	return filepath.Join(state, "packages", p.Name(), p.Pin.Release, p.BuildFolder)
 }
@@ -264,7 +266,7 @@ func (p *IPCPackage) InstallRecord(state string) string {
 // with its metadata record: the tree every launch proves and holds
 // (INF-F1..F4).
 func (p *IPCPackage) InstallTree(root, record string) programfiles.Tree {
-	return programfiles.Tree{Name: p.Name() + " " + p.Pin.Release, Root: root, Manifest: p.Pin.manifest(), Record: record}
+	return programfiles.Tree{Name: p.Name() + " " + p.Pin.Release, Root: root, Manifest: p.Pin.Manifest(), Record: record}
 }
 
 // Install copies the build's files from the package into root, OA's engine
@@ -277,13 +279,13 @@ func (p *IPCPackage) Install(ctx context.Context, files *programfiles.Verifier, 
 		return tree, nil
 	}
 	source := filepath.Join(p.Source, p.BuildFolder)
-	if err := programfiles.Verify(ctx, p.Name(), source, p.Pin.manifest()); err != nil {
+	if err := programfiles.Verify(ctx, p.Name(), source, p.Pin.Manifest()); err != nil {
 		return programfiles.Tree{}, fmt.Errorf("the engine package %s does not match its pins: %w", p.Name(), err)
 	}
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return programfiles.Tree{}, err
 	}
-	for _, f := range p.Pin.folderFiles() {
+	for _, f := range p.Pin.FolderFiles() {
 		if err := copyPackageFile(filepath.Join(source, f.Path), filepath.Join(root, f.Path)); err != nil {
 			return programfiles.Tree{}, fmt.Errorf("installing %s of the engine package %s: %w", f.Path, p.Name(), err)
 		}
@@ -335,7 +337,7 @@ type IPCEngineOptions struct {
 	// MemoryLimit is the engine job's per-process memory limit; zero sets
 	// none.
 	MemoryLimit uint64
-	// Exited receives each launch's exit record (KIT-P3).
+	// Exited receives each launch's exit record.
 	Exited func(engineproc.Exit)
 	Report func(error)
 	// Watch is how often a running engine's sockets are checked again; zero
@@ -358,6 +360,13 @@ type IPCEngineOptions struct {
 	// Context is the provider's serving context; the chat turns of an
 	// oa-engine package's launch end with it or with the launch.
 	Context context.Context
+	// IOIdle is how long a frame written to an oa-engine package may move
+	// no byte before the engine counts as stuck and is stopped;
+	// zero reads DefaultIOIdle.
+	IOIdle time.Duration
+	// Stored opens a stored message list or part text a relayed chat
+	// request names (StoredContent); nil reads none.
+	Stored func(context.Context, string) (io.ReadCloser, error)
 	// gpuFamilies reads this computer's graphics families for the build's
 	// targets; nil reads gpufamily.Machine. Only tests set it.
 	gpuFamilies func() ([]string, error)
@@ -376,7 +385,7 @@ type PartSource struct {
 // An IPCEngine launches an installed oa-ipc package on an inherited endpoint
 // and reaches the running launch through a client that binds the engine's
 // server before every call (identity ID-T8, inherited clause). Start is the
-// holder's component start (KIT-P5).
+// holder's component start.
 type IPCEngine struct {
 	opts     IPCEngineOptions
 	mu       sync.Mutex
@@ -457,6 +466,9 @@ func NewIPCEngine(opts IPCEngineOptions) (*IPCEngine, error) {
 	}
 	if opts.Ready <= 0 {
 		opts.Ready = DefaultReady
+	}
+	if opts.IOIdle <= 0 {
+		opts.IOIdle = DefaultIOIdle
 	}
 	if opts.CallTimeout <= 0 {
 		opts.CallTimeout = 60 * time.Second
@@ -540,7 +552,7 @@ func (e *IPCEngine) report(err error) {
 // and its inherited endpoint, starts the program in its job with that one
 // handle, closes the launcher's copy, and returns the engine as the holder
 // owns it: ready once endpoint@1 Describe states every served contract
-// ready, with no TCP or UDP socket in its tree (INF-EL2). ctx, the loading
+// ready, with no TCP or UDP socket in its tree. ctx, the loading
 // call's context, bounds proving the tree.
 func (e *IPCEngine) Start(ctx context.Context) (holder.Owned, error) {
 	e.mu.Lock()
@@ -561,7 +573,7 @@ func (e *IPCEngine) Start(ctx context.Context) (holder.Owned, error) {
 		e.mu.Unlock()
 	}()
 	p := e.opts.Package
-	if err := p.Pin.fits(p.Name(), e.opts.gpuFamilies); err != nil {
+	if err := p.Pin.Fits(p.Name(), e.opts.gpuFamilies); err != nil {
 		return nil, err
 	}
 	hold, err := e.opts.Files.Launch(ctx, e.opts.Tree)
@@ -623,8 +635,7 @@ func (e *IPCEngine) Start(ctx context.Context) (holder.Owned, error) {
 	recordEngine(e.opts.Logger, "engine launch", slog.String("engine", p.Name()), slog.String("release", p.Pin.Release),
 		slog.String("binding", "oa-ipc"), slog.String("args.private", fmt.Sprintf("%q", args)))
 	recordEngine(e.opts.Logger, "engine network", slog.String("engine", p.Name()), slog.String("deny", "sampled"), slog.String("reason", ipcSampled))
-	// The engine names its launcher by the handle the endpoint hands it
-	// (KIT-PK4).
+	// The engine names its launcher by the handle the endpoint hands it.
 	process, err := engineproc.Start(engineproc.Spec{Program: program, Args: args, Env: sortedEnvironment(append(env, endpoint.Environment()...)),
 		Log: newEngineLog(e.opts.Logger, program), MemoryLimit: e.opts.MemoryLimit, Inherit: inherit,
 		Engine: p.Name(), Model: p.Name(), Provider: "modelhost", Exited: e.opts.Exited})
@@ -806,7 +817,7 @@ func loanDeliveries(shape engine.PartShape) ([]lend2.Delivery, []lend2.DeviceHan
 }
 
 // borrowPart borrows model from residency for launch and prepares its
-// handles (KIT-MR5, STO-N3).
+// handles.
 func borrowPart(b lend2.Lending, model, launch string, accepts []lend2.Delivery, devices []lend2.DeviceHandle, ended *loanEnded, log func(error)) (*engineLoan, error) {
 	for len(launch) > 128 {
 		_, size := utf8.DecodeLastRuneInString(launch)
@@ -836,7 +847,7 @@ func borrowPart(b lend2.Lending, model, launch string, accepts []lend2.Delivery,
 // launch fails: the model's file is no way around that refusal.
 var errBorrowRefused = errors.New("model residency refused the loan")
 
-// LaunchAmount is the bytes one launch of p with parts leases (RES-L9): the
+// LaunchAmount is the bytes one launch of p with parts leases: the
 // manifest's base, plus its weight_byte cost times the size of each part's
 // file. A part lent without a file to read adds nothing, and a cost that is
 // not a decimal number counts as one.
@@ -869,7 +880,7 @@ func (p *IPCPackage) LaunchAmount(parts map[string]PartSource) int64 {
 // ipcSampled is why an oa-ipc package runs without the kernel's network
 // deny: it has no engine sandbox yet, and the engine stage that adopts the
 // package verifies its GPU path inside one first (ruling 49.3). Its
-// sockets are sampled while it runs (KIT-P7).
+// sockets are sampled while it runs.
 const ipcSampled = "an oa-ipc engine package has no engine sandbox until its engine stage verifies its GPU path inside one"
 
 // ready asks the engine's endpoint@1 Describe whether every contract the

@@ -71,7 +71,7 @@ use.
 
 The model host launches one llama.cpp release, pinned in its engine package's
 manifest
-[`go/host/packages/llama.cpp-vulkan/oa-engine.json`](go/host/packages/llama.cpp-vulkan/oa-engine.json)
+[`go/reviewed/packages/llama.cpp-vulkan/oa-engine.json`](go/reviewed/packages/llama.cpp-vulkan/oa-engine.json)
 (provider kit KIT-PK2). On Windows x64 it is b10825 Vulkan,
 `llama-b10825-bin-win-vulkan-x64.zip` from
 `https://github.com/ggml-org/llama.cpp/releases/download/b10825/`. The

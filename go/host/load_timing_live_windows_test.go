@@ -272,7 +272,12 @@ func TestLiveLoadTiming(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pinState := t.TempDir()
+	// MODELHOST_LIVE_ENGINE_STATE keeps the engine in one folder across runs,
+	// as a person's install does; empty installs it in a new folder each run.
+	pinState := os.Getenv("MODELHOST_LIVE_ENGINE_STATE")
+	if pinState == "" {
+		pinState = t.TempDir()
+	}
 	pin, installed := installOABuild(t, program, pinState)
 	window, family := os.Getenv("MODELHOST_LIVE_CTX"), os.Getenv("MODELHOST_LIVE_FAMILY")
 	if window == "" {
@@ -318,6 +323,17 @@ func TestLiveLoadTiming(t *testing.T) {
 	t.Logf("residencyd:\n%s", lender.log.String())
 	t.Logf("request to ready %.2f s; first token %.2f s after the request (%.2f s after ready): %q",
 		ready.Seconds(), firstAt.Seconds(), (firstAt - ready).Seconds(), first)
+	// A run of the promise path that was lent once its fill ended measured
+	// the other path: it fails with residencyd's cause, so no table mixes them.
+	if os.Getenv("MODELHOST_LIVE_PROMISE") == "1" && !strings.Contains(lender.log.String(), "lent while filling") {
+		cause := "residencyd logged no cause"
+		for _, line := range strings.Split(lender.log.String(), "\n") {
+			if i := strings.Index(line, "is lent once its fill ends: "); i >= 0 {
+				cause = line[i:]
+			}
+		}
+		t.Fatalf("MODELHOST_LIVE_PROMISE=1, but the weights were not lent while filling: %s", cause)
+	}
 
 	// MODELHOST_LIVE_PROMPT_WORDS: prompt reading of a long prompt with the
 	// model file's bytes as the fill left them (read unbuffered, so none in

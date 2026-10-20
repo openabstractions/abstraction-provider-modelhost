@@ -22,10 +22,15 @@ import (
 	resource "github.com/openabstractions/abstraction-resource/go/client"
 	"github.com/openabstractions/abstraction-resource/go/holder"
 	lend2 "github.com/openabstractions/abstraction-storage/go/abstraction/storage/lend2"
+	storageclient "github.com/openabstractions/abstraction-storage/go/client"
 
 	"github.com/openabstractions/abstraction-provider-modelhost/go/host"
 	"github.com/openabstractions/abstraction-provider-modelhost/go/service"
 )
+
+// startingRuntime is the runtime that started this provider, as its
+// launch names it.
+var startingRuntime = providerhost.RuntimeServer
 
 const packageUsage = `Usage: modelhostd serve-package --endpoint NAME --package DIR [options]
 
@@ -214,12 +219,31 @@ func runServePackage(args []string, stdout, stderr io.Writer, getenv func(string
 	if err != nil {
 		return fail(1, "state folder: %v", err)
 	}
+	// Stored chat text is read from the runtime's content store, verified as
+	// the serving runtime.
+	contentEndpoint, err := runtimeEndpoint(getenv, "ABSTRACTION_CONTENT_ENDPOINT", "storage-content-v1")
+	if err != nil {
+		return fail(1, "content endpoint: %v", err)
+	}
+	stored := host.StoredContent(storageclient.NewWithTransport(listen.FrameClient{Endpoint: contentEndpoint, Server: providerhost.RuntimeServer(getenv)}))
 	handler, closeDiagnostics := resolvedDiagnostics("modelhostd")
 	defer closeDiagnostics()
 	logger := slog.New(handler)
 	report := func(err error) {
 		//unchecked: diagnostics have no return path
 		fmt.Fprintf(stderr, "modelhostd: %v\n", err)
+	}
+
+	// Leases come only from the runtime that started this provider, proved
+	// as that process.
+	var leaseServer *listen.ServerExpectation
+	if starter := startingRuntime(getenv); starter == nil {
+		return fail(1, "resource endpoint: the runtime that started this provider could not be verified")
+	} else if leaseServer, err = (leaseRuntime{endpoint: leaseEndpoint, program: starter.Program, process: *starter.Process}).verify(false); err != nil {
+		return fail(1, "resource endpoint: %v", err)
+	}
+	if *resourceName != "" && !scratchResource.MatchString(*resourceName) {
+		return fail(2, "--resource %q is not a device resource: memory, card:N or npu:N", *resourceName)
 	}
 
 	// The build is installed in this provider's engine folder and proved
@@ -240,7 +264,7 @@ func runServePackage(args []string, stdout, stderr io.Writer, getenv func(string
 	if err != nil {
 		return fail(1, "install: %v", err)
 	}
-	logger.Info("engine package installed", "engine", pkg.Name(), "release", pkg.Pin.Release, "build", pkg.BuildFolder, "folder", root)
+	logger.Info("engine package installed", "engine", pkg.Name(), "release", pkg.Pin.Release, "build", pkg.BuildFolder, "folder", root, "program", pkg.Pin.Program)
 
 	temp := filepath.Join(state, "package-temp", pkg.Name())
 	if err := os.MkdirAll(temp, 0o700); err != nil {
@@ -248,7 +272,7 @@ func runServePackage(args []string, stdout, stderr io.Writer, getenv func(string
 	}
 	launches, err := host.NewIPCEngine(host.IPCEngineOptions{Package: pkg, Tree: tree, Files: files, Temp: temp,
 		Logger: logger, Ready: *ready, MemoryLimit: *memoryLimit, Exited: engineExitReport(stderr, logger),
-		Report: report, Watch: 30 * time.Second, Parts: parts, Options: options, Borrowing: borrowing, Set: *setManifest, Context: ctx})
+		Report: report, Watch: 30 * time.Second, Parts: parts, Options: options, Borrowing: borrowing, Set: *setManifest, Context: ctx, Stored: stored})
 	if err != nil {
 		return fail(2, "%v", err)
 	}
@@ -264,7 +288,7 @@ func runServePackage(args []string, stdout, stderr io.Writer, getenv func(string
 	if name == "" {
 		name = packageResource(pkg.Manifest)
 	}
-	leases := resource.NewWithTransport(listen.FrameClient{Endpoint: leaseEndpoint})
+	leases := resource.NewWithTransport(listen.FrameClient{Endpoint: leaseEndpoint, Server: leaseServer})
 	needs := openSystemNeeds(name, report)
 	defer needs.stop()
 	h, err := holder.New(holder.Options{Leases: leases, Resource: name, Idle: needs.idle(*idle, report), Wait: *wait, KeepLoaded: true,

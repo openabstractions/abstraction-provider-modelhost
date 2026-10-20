@@ -21,11 +21,8 @@ import (
 // inline_limit travels on the texts stream, and text, reasoning and a tool
 // call come back as chat@3 events.
 func TestChatService(t *testing.T) {
-	ch := chatEngineChannel(t)
+	ch := startChatEngine(t)
 	ctx := t.Context()
-	if _, err := ch.Ready(ctx); err != nil {
-		t.Fatal(err)
-	}
 	long := strings.Repeat("x", 100000)
 	content := wire.ChatContent{
 		Messages: []wire.ChatMessage{
@@ -87,9 +84,9 @@ func TestChatService(t *testing.T) {
 	}
 }
 
-// chatEngineChannel builds the C++ chat engine on the SDK, starts it and
-// answers its channel; the engine exits when the test ends.
-func chatEngineChannel(t *testing.T) *enginechannel.Channel {
+// startChatEngine builds the stand-in chat engine on the SDK, starts it with
+// its channel handed at start and waits for its ready frame.
+func startChatEngine(t *testing.T) *enginechannel.Channel {
 	t.Helper()
 	cxx := os.Getenv("CXX")
 	if cxx == "" {
@@ -120,7 +117,7 @@ func chatEngineChannel(t *testing.T) *enginechannel.Channel {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := engineproc.Start(engineproc.Spec{Program: program, Env: append(os.Environ(), h.Environment()...), Inherit: h.Inherit(), Files: h.Files(), Engine: "chat"})
+	p, err := engineproc.Start(engineproc.Spec{Program: program, Env: append(os.Environ(), h.Environment()...), Inherit: h.Inherit(), Engine: "chat"})
 	if herr := h.Handed(); err != nil || herr != nil {
 		t.Fatal(err, herr)
 	}
@@ -130,5 +127,8 @@ func chatEngineChannel(t *testing.T) *enginechannel.Channel {
 		_ = ch.Close()
 		<-p.Exited()
 	})
+	if _, err := ch.Ready(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	return ch
 }

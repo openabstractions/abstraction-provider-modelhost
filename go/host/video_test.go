@@ -999,18 +999,18 @@ func TestPlaceVideoModelsBindsInPlace(t *testing.T) {
 	if _, err := PlaceVideoModels(context.Background(), set, only, filepath.Join(root, "state", "decoy.places")); err == nil || !strings.Contains(err.Error(), "decoder.safetensors") {
 		t.Fatalf("the decoy: %v", err)
 	}
-	if err := FastWan22TI2V5B.valid(); err != nil {
+	if err := FastWan22TI2V5B.Valid(); err != nil {
 		t.Fatal(err)
 	}
 	for _, s := range ModelSets {
-		if err := s.valid(); err != nil {
+		if err := s.Valid(); err != nil {
 			t.Fatalf("%s: %v", s.Name, err)
 		}
 		if named, ok := ModelSetNamed(s.Name); !ok || named.Name != s.Name {
 			t.Fatalf("%s is not found by name", s.Name)
 		}
 	}
-	if err := reviewedVideoPin().valid(); err != nil || len(reviewedVideoPin().Files) != 21 {
+	if err := reviewedVideoPin().Valid(); err != nil || len(reviewedVideoPin().Files) != 21 {
 		t.Fatalf("the reviewed pin: %v", err)
 	}
 }
@@ -1211,7 +1211,7 @@ func TestVideoRequestsAreHeldToTheModelSet(t *testing.T) {
 func TestHummingbirdRowRunsAsData(t *testing.T) {
 	requireEnginePeer(t)
 	row := HummingbirdXTI2V
-	if err := row.valid(); err != nil {
+	if err := row.Valid(); err != nil {
 		t.Fatal(err)
 	}
 	transformer, _ := row.File(RoleDiffusionModel)

@@ -37,6 +37,9 @@ const RelayCallBudget = 2 * time.Minute
 // the runtime's content read.
 const speechContract = "abstraction.inference/speech@1"
 
+// chatV4Contract is chat@4, served on the same chat as chat@3.
+const chatV4Contract = "abstraction.inference/chat@4"
+
 // IPCRelay serves an oa-ipc engine package's contracts on this provider's
 // endpoint for its designated runtimes (MODELHOST-P1..P3). Every call that
 // names a served contract loads the engine through the holder, under its
@@ -167,7 +170,7 @@ func (r *IPCRelay) serveCall(parent context.Context, conn listen.Conn) error {
 	defer done()
 	service, _, err := wire.ServiceMethod(call.Frame)
 	if err != nil {
-		reply, _ := wire.ServeEndpoint(call.Frame, r.Package.Name(), r.Package.Pin.Release)
+		reply, _ := wire.ServeEndpointContext(listen.CallContext(call), call.Frame, r.Package.Name(), r.Package.Pin.Release)
 		return call.Reply(reply)
 	}
 	peer, err := call.Peer()
@@ -184,7 +187,7 @@ func (r *IPCRelay) serveCall(parent context.Context, conn listen.Conn) error {
 	case strings.HasPrefix(service, "abstraction.storage/content-"):
 		// The content store admits the designated runtimes and this program
 		// (providerhost.NewDesignatedContent).
-		reply, err = contentapi.ServeEndpoint(call.Frame, r.Package.Name(), r.Package.Pin.Release, r.Content.Component.Services(call, ctx)...)
+		reply, err = contentapi.ServeEndpointContext(listen.CallContext(call), call.Frame, r.Package.Name(), r.Package.Pin.Release, r.Content.Component.Services(call, ctx)...)
 	case !runtime:
 		return fmt.Errorf("modelhost: relay caller %s is not a designated runtime", program)
 	case service == "abstraction.facade/endpoint@1" || service == "abstraction.facade/endpoint@2":
@@ -192,7 +195,7 @@ func (r *IPCRelay) serveCall(parent context.Context, conn listen.Conn) error {
 	case slices.Contains(r.Package.Contracts(), service):
 		reply, err = r.relay(ctx, service, call)
 	default:
-		reply, err = wire.ServeEndpoint(call.Frame, r.Package.Name(), r.Package.Pin.Release)
+		reply, err = wire.ServeEndpointContext(listen.CallContext(call), call.Frame, r.Package.Name(), r.Package.Pin.Release)
 	}
 	if err != nil {
 		return err
@@ -232,6 +235,9 @@ func (r *IPCRelay) relay(ctx context.Context, service string, call *listen.Frame
 		chat, ok := r.Launcher.Chat()
 		if !ok {
 			return serviceRefusal(frame, "engine:unavailable")
+		}
+		if service == chatV4Contract {
+			return (&wire.ChatV4Dispatcher{Handler: chat.HoldingV4(call.KeepRequest)}).ExchangeFrame(frame)
 		}
 		return (&wire.ChatV3Dispatcher{Handler: chat.Holding(call.KeepRequest)}).ExchangeFrame(frame)
 	}
@@ -287,6 +293,7 @@ func refusedReply(frame []byte, admission wire.ChatAdmission) ([]byte, error) {
 	failed := loadFailed(host.Unavailable)
 	return wire.ServeEndpoint(frame, "modelhost", "",
 		&wire.ChatV3Dispatcher{Handler: startRefused{loadFailed: failed, admission: admission}},
+		&wire.ChatV4Dispatcher{Handler: startRefusedV4{startRefused{loadFailed: failed, admission: admission}}},
 		&wire.SpeechDispatcher{Handler: loadFailedSpeech{failed}},
 		&wire.ImageDispatcher{Handler: loadFailedImage{failed}},
 		&wire.VideoDispatcher{Handler: loadFailedVideo{failed}})
@@ -333,6 +340,10 @@ func (r *IPCRelay) watchLoanEnd(name string) {
 		}
 	}()
 }
+
+type startRefusedV4 struct{ startRefused }
+
+func (w startRefusedV4) Start(wire.RequestV4) (wire.ChatAdmission, error) { return w.admission, nil }
 
 // ensure is the running engine's client, loading it first.
 func (r *IPCRelay) ensure(ctx context.Context) (listen.FrameClient, error) {
@@ -424,7 +435,7 @@ func serviceRefusal(frame []byte, word string) ([]byte, error) {
 		word = host.Unavailable
 	}
 	failed := loadFailed(word)
-	return wire.ServeEndpoint(frame, "modelhost", "", &wire.ChatV3Dispatcher{Handler: failed}, &wire.SpeechDispatcher{Handler: loadFailedSpeech{failed}},
+	return wire.ServeEndpoint(frame, "modelhost", "", &wire.ChatV3Dispatcher{Handler: failed}, &wire.ChatV4Dispatcher{Handler: loadFailedV4{failed}}, &wire.SpeechDispatcher{Handler: loadFailedSpeech{failed}},
 		&wire.ImageDispatcher{Handler: loadFailedImage{failed}}, &wire.VideoDispatcher{Handler: loadFailedVideo{failed}})
 }
 
@@ -473,6 +484,13 @@ func (w loadFailed) GetHistoryWindow() (wire.ChatHistoryRead, error) {
 
 func (w loadFailed) Start(wire.RequestV3) (wire.ChatAdmission, error) {
 	return wire.ChatAdmission{Outcome: wire.ChatStartOutcomeUnavailable, Reason: string(w)}, nil
+}
+
+// loadFailedV4 is loadFailed's chat@4 shape.
+type loadFailedV4 struct{ loadFailed }
+
+func (w loadFailedV4) Start(wire.RequestV4) (wire.ChatAdmission, error) {
+	return wire.ChatAdmission{Outcome: wire.ChatStartOutcomeUnavailable, Reason: string(w.loadFailed)}, nil
 }
 
 func (w loadFailed) Observe(string, int64, int64, int64, int64) (wire.ChatPage, error) {

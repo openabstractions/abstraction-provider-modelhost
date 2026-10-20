@@ -73,6 +73,8 @@ func TestFreeCapacityChat3UsesExistingModelhostAdmissionAndRefusesHeldBeforeEngi
 	}
 }
 
+// The cold title is the runtime's forward from the shared fixture: one free
+// acquisition, no normal one, and the main model keeps its lease.
 func TestFreeCapacityColdChat3JoinsLoadingAndPreservesMainLease(t *testing.T) {
 	self, err := os.Executable()
 	if err != nil {
@@ -127,11 +129,18 @@ func TestFreeCapacityColdChat3JoinsLoadingAndPreservesMainLease(t *testing.T) {
 	if window.Window == nil {
 		t.Fatalf("window=%+v", window)
 	}
-	request := wire.RequestV3{Identity: acceptance.RequestIdentity{Key: "title-cold", HistoryEpoch: window.Window.HistoryEpoch},
-		Target: wire.ChatTarget{Model: "tiny:1b"}, Content: wire.ChatContent{
-			Messages:   []wire.ChatMessage{{Role: wire.RoleUser, Parts: []wire.ChatInputPart{{Kind: wire.PartKindText, Text: "title"}}}},
-			Guarantees: []wire.ChatGuarantee{wire.ChatGuaranteeLocalOnly, wire.ChatGuaranteeFreeCapacity}}}
-	admission := provider.StartV3(context.Background(), subject, request)
+	// The request is the runtime's forward of a title, as the shared fixture
+	// holds it; the epoch is this host's own.
+	data, err := os.ReadFile(privateInput(t, "..", "..", "..", "abstraction-inference", "go", "testdata", "title-native-forward.v4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := wire.DecodeRequestV4(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Identity.HistoryEpoch = window.Window.HistoryEpoch
+	admission := provider.StartV4(context.Background(), subject, *request)
 	if admission.Outcome != wire.ChatStartOutcomeAccepted {
 		t.Fatalf("cold admission=%+v", admission)
 	}

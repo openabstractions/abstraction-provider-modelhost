@@ -21,7 +21,7 @@ func TestLTXSetIsPinnedBySizeDigestAndSource(t *testing.T) {
 	if !ok || set.DisplayTitle() != "LTX-2.5 (video with sound)" || set.Review != ltxReview {
 		t.Fatalf("the ltx-2.5 row is %+v", set)
 	}
-	if err := set.valid(); err != nil {
+	if err := set.Valid(); err != nil {
 		t.Fatal(err)
 	}
 	type pin struct {

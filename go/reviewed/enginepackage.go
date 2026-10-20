@@ -1,4 +1,4 @@
-package host
+package reviewed
 
 import (
 	"bytes"
@@ -21,11 +21,11 @@ import (
 	router "github.com/openabstractions/abstraction-router/go"
 )
 
-// manifestFile is the file an engine package carries its EngineManifest in
+// ManifestFile is the file an engine package carries its EngineManifest in
 // (provider kit KIT-PK1).
-const manifestFile = "oa-engine.json"
+const ManifestFile = "oa-engine.json"
 
-// bundledPackages are the engine packages this provider installs with
+// BundledPackages are the engine packages this provider installs with
 // OpenAbstractions: the folder of each holds its oa-engine.json. They travel
 // inside the signed provider program, so their manifests carry its signature.
 //
@@ -61,32 +61,32 @@ const manifestFile = "oa-engine.json"
 // has no download URL.
 //
 //go:embed packages/*/oa-engine.json
-var bundledPackages embed.FS
+var BundledPackages embed.FS
 
 // Bundled package folders under packages/.
 const (
-	chatPackage    = "llama.cpp-vulkan"
-	videoPackage   = "stable-diffusion.cpp-vulkan"
-	oaVideoPackage = "stable-diffusion.cpp-oa-vulkan"
-	oaMediaPackage = "stable-diffusion.cpp-oa-ipc-vulkan"
+	ChatPackage    = "llama.cpp-vulkan"
+	VideoPackage   = "stable-diffusion.cpp-vulkan"
+	OAVideoPackage = "stable-diffusion.cpp-oa-vulkan"
+	OAMediaPackage = "stable-diffusion.cpp-oa-ipc-vulkan"
 )
 
 // Wire names of the capability contracts the bundled packages serve.
 const (
-	chatContract  = "abstraction.inference/chat@1"
-	videoContract = "abstraction.inference/video@1"
+	ChatContract  = "abstraction.inference/chat@1"
+	VideoContract = "abstraction.inference/video@1"
 )
 
 // ReadEnginePackage reads and decodes the oa-engine.json in dir. A manifest
 // above engine.MaxManifestBytes, one the generated reader refuses, or one
 // whose binding reason does not follow its kind is refused.
 func ReadEnginePackage(dir string) (*engine.EngineManifest, error) {
-	f, err := os.Open(filepath.Join(dir, manifestFile))
+	f, err := os.Open(filepath.Join(dir, ManifestFile))
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	return decodeManifest(f, filepath.Join(dir, manifestFile))
+	return decodeManifest(f, filepath.Join(dir, ManifestFile))
 }
 
 // OutputProfileKey is the engine profile key that states the output token
@@ -142,7 +142,7 @@ func profileString(m *engine.EngineManifest, key string) string {
 
 // ChatOutput is the output token limit the bundled chat engine package's
 // profile states, 0 when it states none.
-func ChatOutput() int64 { return PackageOutput(bundledPackage()[chatPackage]) }
+func ChatOutput() int64 { return PackageOutput(BundledPackage()[ChatPackage]) }
 
 // DecodeEnginePackage decodes oa-engine.json bytes as ReadEnginePackage
 // does; name labels them in errors.
@@ -194,30 +194,30 @@ func bindingReasonFollowsKind(b engine.EngineBinding) error {
 func LaunchedEngineBindings(chat, video, oaVideo bool) []router.Engine {
 	var out []router.Engine
 	add := func(id, name string) {
-		b := bundledPackage()[name].Binding
+		b := BundledPackage()[name].Binding
 		out = append(out, router.Engine{ID: id, Binding: b.Kind.String(), BindingReason: b.Reason})
 	}
 	if chat {
-		add("llamacpp", chatPackage)
+		add("llamacpp", ChatPackage)
 	}
 	switch {
 	case video && oaVideo:
-		add("sdcpp", oaVideoPackage)
+		add("sdcpp", OAVideoPackage)
 	case video:
-		add("sdcpp", videoPackage)
+		add("sdcpp", VideoPackage)
 	}
 	return out
 }
 
-// packageReason is a bundled package's binding reason (KIT-PK1).
-func packageReason(name string) string { return bundledPackage()[name].Binding.Reason }
+// PackageReason is a bundled package's binding reason (KIT-PK1).
+func PackageReason(name string) string { return BundledPackage()[name].Binding.Reason }
 
-// bundledPackage is one bundled package's manifest, decoded once.
-var bundledPackage = sync.OnceValue(func() map[string]*engine.EngineManifest {
+// BundledPackage is one bundled package's manifest, decoded once.
+var BundledPackage = sync.OnceValue(func() map[string]*engine.EngineManifest {
 	out := map[string]*engine.EngineManifest{}
-	for _, name := range []string{chatPackage, videoPackage, oaVideoPackage, oaMediaPackage} {
-		file := path.Join("packages", name, manifestFile)
-		f, err := bundledPackages.Open(file)
+	for _, name := range []string{ChatPackage, VideoPackage, OAVideoPackage, OAMediaPackage} {
+		file := path.Join("packages", name, ManifestFile)
+		f, err := BundledPackages.Open(file)
 		if err != nil {
 			panic(fmt.Sprintf("the bundled engine package %s: %v", name, err))
 		}
@@ -240,20 +240,20 @@ var bundledPackage = sync.OnceValue(func() map[string]*engine.EngineManifest {
 // entries and the review. The pin takes loans when the package's weights
 // part lists a loan kind ahead of path (KIT-PK3).
 func PackagePin(m *engine.EngineManifest, goos, goarch string) (EnginePin, bool, error) {
-	system, arch := packagePlatform(goos, goarch)
+	system, arch := PackagePlatform(goos, goarch)
 	i := slices.IndexFunc(m.Builds, func(b engine.EngineBuild) bool { return b.OS == system && b.Arch == arch })
 	if i < 0 {
 		return EnginePin{}, false, nil
 	}
-	pin, err := buildPin(m, m.Builds[i])
+	pin, err := BuildPin(m, m.Builds[i])
 	if err != nil {
 		return EnginePin{}, false, err
 	}
 	return pin, true, nil
 }
 
-// buildPin is the EnginePin of m's build b.
-func buildPin(m *engine.EngineManifest, b engine.EngineBuild) (EnginePin, error) {
+// BuildPin is the EnginePin of m's build b.
+func BuildPin(m *engine.EngineManifest, b engine.EngineBuild) (EnginePin, error) {
 	pin := EnginePin{Release: m.Version, Program: b.Program, Files: pinFiles(b.Files), Excluded: b.Excluded, Review: b.Review,
 		Targets: slices.Clone(b.Targets)}
 	if a := b.Archive; a != nil {
@@ -274,14 +274,14 @@ func buildPin(m *engine.EngineManifest, b engine.EngineBuild) (EnginePin, error)
 	pin.SlotState = profileString(m, slotStateProfileKey)
 	pin.PrefillShare = profileString(m, prefillShareProfileKey) == "true"
 	pin.LazyLoan = slices.Contains(strings.Fields(profileString(m, lazyLoanProfileKey)), b.OS+"-"+b.Arch)
-	if err := pin.valid(); err != nil {
+	if err := pin.Valid(); err != nil {
 		return EnginePin{}, fmt.Errorf("the engine package %s: %w", m.Name, err)
 	}
 	return pin, nil
 }
 
-// packagePlatform spells Go's platform as a manifest's build names it.
-func packagePlatform(goos, goarch string) (string, string) {
+// PackagePlatform spells Go's platform as a manifest's build names it.
+func PackagePlatform(goos, goarch string) (string, string) {
 	if goos == "darwin" {
 		goos = "macos"
 	}
@@ -323,9 +323,26 @@ func KitPin(m *engine.EngineManifest, kit engine.Kit, contract, goos, goarch str
 
 // bundledPin is the pin a bundled package holds for a platform.
 func bundledPin(name string, kit engine.Kit, contract, goos, goarch string) (EnginePin, bool) {
-	pin, ok, err := KitPin(bundledPackage()[name], kit, contract, goos, goarch)
+	pin, ok, err := KitPin(BundledPackage()[name], kit, contract, goos, goarch)
 	if err != nil {
 		panic(err)
 	}
 	return pin, ok
 }
+
+// MediaPin is the pin of the bundled oa-ipc picture package's build for goos
+// and goarch.
+func MediaPin(goos, goarch string) (EnginePin, error) {
+	m := BundledPackage()[OAMediaPackage]
+	pin, ok, err := PackagePin(m, goos, goarch)
+	if err != nil {
+		return EnginePin{}, err
+	}
+	if !ok {
+		return EnginePin{}, fmt.Errorf("the engine package %s has no build for %s/%s", m.Name, goos, goarch)
+	}
+	return pin, nil
+}
+
+// DefaultResource is the device a model host leases when its options name none.
+const DefaultResource = "card:0"

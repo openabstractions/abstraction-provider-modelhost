@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/openabstractions/abstraction-provider-modelhost/go/reviewed"
 	"log/slog"
 	"math"
 	"net/http"
@@ -126,7 +127,7 @@ type Options struct {
 	PromptCacheMax int64
 }
 
-const DefaultResource = "card:0"
+const DefaultResource = reviewed.DefaultResource
 const (
 	// DefaultIdle is no idle deadline: a resident stays until something
 	// needs its memory.
@@ -174,6 +175,8 @@ type Host struct {
 	// the engines for the preload.
 	warm       *warmer
 	warmClient *http.Client
+	// prep runs preparations (prepare.go).
+	prep preparer
 	// watch is how often a running engine's sockets are checked again.
 	watch time.Duration
 	// afterFailedCheck, set by tests only, runs between a failed running
@@ -309,6 +312,8 @@ func (h *Host) dropEngine(p *Process) {
 			h.warm.engineChanged(host)
 		}
 	}
+	// An engine's stop is the event a queued preparation waits for.
+	go h.startPrepare()
 }
 
 // observeRequest hears every request that runs work on its way to the
@@ -692,6 +697,7 @@ func (h *Host) engineLoad(ctx context.Context, name string, engine Engine, objec
 		// lease, which its borrow names (STO-N8).
 		grant.lease = h.notes.lease(name)
 		engine.loadCtx = ctx
+		engine.Preparation = h.preparing(name)
 		process, err := engine.start(object.Path, object.ID, name, grant)
 		if err != nil {
 			return nil, err
@@ -828,6 +834,7 @@ func (h *Host) Unload(name, why string) { h.resources.Unload(name, why) }
 // operating system's memory-pressure or power-saving notice. An engine in
 // use stops when its calls end, if still reports the need standing then.
 func (h *Host) YieldToSystem(cause string, still func() bool) []string {
+	h.cancelPrepare(fmt.Errorf("%w: %s", errPrepareCancelled, cause))
 	return h.resources.YieldIdleWhile(cause, still)
 }
 
@@ -844,6 +851,7 @@ func (h *Host) Run(ctx context.Context) {
 	go func() { defer close(done); h.contextLoop(ctx) }()
 	rechecked := make(chan struct{})
 	go func() { defer close(rechecked); h.recheckLoop(ctx) }()
+	h.prepareAtStart()
 	h.resources.Run(ctx)
 	cancel()
 	<-done
@@ -852,6 +860,7 @@ func (h *Host) Run(ctx context.Context) {
 
 // Close stops the video worker, then every engine, and releases the leases.
 func (h *Host) Close() {
+	h.closePrepare()
 	h.loadMu.Lock()
 	h.loadClosed = true
 	if h.loadCancel != nil {

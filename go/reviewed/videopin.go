@@ -1,4 +1,4 @@
-package host
+package reviewed
 
 import (
 	"context"
@@ -17,9 +17,9 @@ import (
 	identity "github.com/openabstractions/abstraction-identity"
 )
 
-// videoReview is the security review whose conditions the video engine kind
+// VideoReview is the security review whose conditions the video engine kind
 // meets (CONTRACT.md MODELHOST-V1..MODELHOST-V9).
-const videoReview = "research/security-reviews/stable-diffusion.cpp-master-843-462d675-video-addendum.md"
+const VideoReview = "research/security-reviews/stable-diffusion.cpp-master-843-462d675-video-addendum.md"
 
 // hummingbirdReview is the file review of Hummingbird-XT image to video,
 // whose conditions add to the video addendum's (amendment 1 there).
@@ -29,7 +29,7 @@ const hummingbirdReview = "research/security-reviews/hummingbird-xt-i2v-files.md
 // platform, read from the bundled stable-diffusion.cpp-vulkan package's
 // manifest (KIT-PK2). Only the Windows x64 Vulkan build has a review.
 func PinnedVideoEngine(goos, goarch string) (EnginePin, bool) {
-	return bundledPin(videoPackage, engine.KitSdcpp, videoContract, goos, goarch)
+	return bundledPin(VideoPackage, engine.KitSdcpp, VideoContract, goos, goarch)
 }
 
 // PinnedOAVideoEngine is OA's own sd-server build for a platform, read from
@@ -37,7 +37,7 @@ func PinnedVideoEngine(goos, goarch string) (EnginePin, bool) {
 // commit with OA's patch, serving its inherited endpoint (KIT-PK2,
 // adopters/sdcpp).
 func PinnedOAVideoEngine(goos, goarch string) (EnginePin, bool) {
-	return bundledPin(oaVideoPackage, engine.KitSdcpp, videoContract, goos, goarch)
+	return bundledPin(OAVideoPackage, engine.KitSdcpp, VideoContract, goos, goarch)
 }
 
 // OAVideoBuild is OA's sd-server build as modelhostd installed it for the
@@ -241,7 +241,7 @@ var FastWanPreset = sdcpp.VideoPreset{Steps: 3, TxtCfg: 1, FlowShift: 3, SampleM
 var FastWan22TI2V5B = ModelSet{
 	Modality: router.ProfileVideo,
 	Name:     "fastwan2.2-ti2v-5b",
-	Review:   videoReview,
+	Review:   VideoReview,
 	// Without flash attention the diffusion model's attention at
 	// 1280x704x121 passed 87 GB of commit and ran the device out of memory;
 	// with it and a tiled decode the run peaked at 32.8 GB
@@ -313,9 +313,9 @@ var HummingbirdXTI2V = ModelSet{
 	},
 }
 
-// ltxReview is the launch review of LTX-2.5 on master-843, whose amendment
+// LTXReview is the launch review of LTX-2.5 on master-843, whose amendment
 // 1 admits the set in this provider.
-const ltxReview = "research/security-reviews/stable-diffusion.cpp-master-843-462d675-ltx-addendum.md"
+const LTXReview = "research/security-reviews/stable-diffusion.cpp-master-843-462d675-ltx-addendum.md"
 
 // Hugging Face revisions of the LTX-2.5 files: the third-party Q8_0
 // transformer and Lightricks' own repository, which is gated (a person's
@@ -374,7 +374,7 @@ var LTX25 = ModelSet{
 	Modality: router.ProfileVideo,
 	Name:     "ltx-2.5",
 	Title:    "LTX-2.5 (video with sound)",
-	Review:   ltxReview,
+	Review:   LTXReview,
 	// Flash attention in the transformer, and a decode tiled in space and
 	// time: research runs 3c and 3d.
 	Options:    []string{"--diffusion-fa", "--vae-tiling", "--temporal-tiling"},
@@ -456,7 +456,7 @@ func (s ModelSet) File(role string) (VideoModelFile, bool) {
 }
 
 // valid refuses a set that cannot be enforced as written.
-func (s ModelSet) valid() error {
+func (s ModelSet) Valid() error {
 	if s.Name == "" || len(s.Files) == 0 {
 		return errors.New("the model set names no files")
 	}
@@ -472,7 +472,7 @@ func (s ModelSet) valid() error {
 	}
 	switch s.Modality {
 	case router.ProfileVideo:
-		return s.validVideo(roles)
+		return s.ValidVideo(roles)
 	case router.ProfileImage:
 		if len(roles) != len(imageSetRoles) {
 			return errors.New("the picture set's roles are not a transformer, a text encoder and a VAE")
@@ -488,7 +488,7 @@ func (s ModelSet) valid() error {
 }
 
 // validVideo refuses a video set that cannot be enforced as written.
-func (s ModelSet) validVideo(roles map[string]bool) error {
+func (s ModelSet) ValidVideo(roles map[string]bool) error {
 	known := false
 	for _, want := range setRoles {
 		match := len(want) == len(roles)
@@ -528,7 +528,7 @@ func (s ModelSet) validVideo(roles map[string]bool) error {
 	if err != nil {
 		return fmt.Errorf("the video model set's options: %w", err)
 	}
-	if _, err := withSwitches(sdcpp.Args{}, options); err != nil {
+	if _, err := WithSwitches(sdcpp.Args{}, options); err != nil {
 		return err
 	}
 	if err := s.Preset.Validate(); err != nil {
@@ -588,22 +588,22 @@ func VideoEngineRecord(stateDir string, pin EnginePin) string {
 // search goes on; a file no search proves is the error, naming each refused
 // candidate. The record at places then names where each file was found.
 func PlaceVideoModels(ctx context.Context, set ModelSet, searches []ModelSearch, places string) (map[string]string, error) {
-	if err := set.valid(); err != nil {
+	if err := set.Valid(); err != nil {
 		return nil, err
 	}
 	return placeFiles(ctx, set.Files, searches, places)
 }
 
-// readPlaces reads the record PlaceVideoModels wrote, refusing one that
+// ReadPlaces reads the record PlaceVideoModels wrote, refusing one that
 // names a file of no pin or misses one.
-func readPlaces(places string, set ModelSet) (map[string]string, error) {
-	where, _, err := readPlacesOwned(places, set)
+func ReadPlaces(places string, set ModelSet) (map[string]string, error) {
+	where, _, err := ReadPlacesOwned(places, set)
 	return where, err
 }
 
-// readPlacesOwned reads the record PlaceVideoModels wrote: where each file
+// ReadPlacesOwned reads the record PlaceVideoModels wrote: where each file
 // lies and the owners it may have to be trusted in place.
-func readPlacesOwned(places string, set ModelSet) (map[string]string, map[string]trustedpath.Owners, error) {
+func ReadPlacesOwned(places string, set ModelSet) (map[string]string, map[string]trustedpath.Owners, error) {
 	return readFilePlaces(places, set.Name, set.Files, kindSdCpp)
 }
 
@@ -634,7 +634,7 @@ func RecordedSetFolders(root, state string) ([]string, error) {
 		if state == "" {
 			continue
 		}
-		where, err := readPlaces(VideoModelPlaces(state, set), set)
+		where, err := ReadPlaces(VideoModelPlaces(state, set), set)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
@@ -655,5 +655,5 @@ const kindSdCpp = "sdcpp"
 // PlacedSetFiles is where an earlier models install found each file of set,
 // from its places record in state: file name to path.
 func PlacedSetFiles(state string, set ModelSet) (map[string]string, error) {
-	return readPlaces(VideoModelPlaces(state, set), set)
+	return ReadPlaces(VideoModelPlaces(state, set), set)
 }

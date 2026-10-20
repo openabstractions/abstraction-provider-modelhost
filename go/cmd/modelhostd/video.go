@@ -179,6 +179,8 @@ func unlockRecorded(dir, stateDir string, record func(string) string, stdout io.
 // proves them there (video addendum condition 2). It copies no file: OA
 // never copies a model for an engine (VISION 2026-10-01).
 func runModels(args []string, stdout, stderr io.Writer, getenv func(string) string) int {
+	// ctx is the command's lifetime: it runs until its work is done.
+	ctx := context.Background()
 	if len(args) == 0 || wantsHelp(args) || args[0] == "help" {
 		if _, err := io.WriteString(stdout, usage); err != nil {
 			return 1
@@ -259,7 +261,7 @@ func runModels(args []string, stdout, stderr io.Writer, getenv func(string) stri
 		if code != 0 {
 			return code
 		}
-		found, err := host.PlaceVideoModels(context.Background(), set, searches, places)
+		found, err := host.PlaceVideoModels(ctx, set, searches, places)
 		if err != nil {
 			return fail(1, "%v", err)
 		}
@@ -269,10 +271,10 @@ func runModels(args []string, stdout, stderr io.Writer, getenv func(string) stri
 		if code := adoptSetFolders(root, linkRoots, set.Files, found, stdout, fail); code != 0 {
 			return code
 		}
-		if err := host.CheckVideoModels(context.Background(), programfiles.NewVerifier(programfiles.Options{}), set, places, record); err != nil {
+		if err := host.CheckVideoModels(ctx, programfiles.NewVerifier(programfiles.Options{}), set, places, record); err != nil {
 			return fail(1, "%v", err)
 		}
-		recordPlacedVideo(set, found, getenv, stderr)
+		recordPlacedVideo(ctx, set, found, getenv, stderr)
 		for _, f := range set.Files {
 			//unchecked: CLI output; the process exit code, not a returned error, already reports the outcome
 			fmt.Fprintf(stdout, "%s: %s\n", f.Name, found[f.Name])
@@ -284,7 +286,7 @@ func runModels(args []string, stdout, stderr io.Writer, getenv func(string) stri
 		if len(from) > 0 {
 			return fail(2, "--from belongs to models install")
 		}
-		if err := host.CheckVideoModels(context.Background(), programfiles.NewVerifier(programfiles.Options{}), set, places, record); err != nil {
+		if err := host.CheckVideoModels(ctx, programfiles.NewVerifier(programfiles.Options{}), set, places, record); err != nil {
 			return fail(1, "%v", err)
 		}
 		//unchecked: CLI output; the process exit code, not a returned error, already reports the outcome
@@ -356,7 +358,7 @@ func protectModelFolders(root, state string, linkRoots []string, dryRun bool, st
 // path readers"): sd-server reads it by path, so its plain file stays and
 // no package of it is built, from before its first launch. A store the
 // runtime has not made yet records nothing, with one line.
-func recordPlacedVideo(set host.ModelSet, found map[string]string, getenv func(string) string, stderr io.Writer) {
+func recordPlacedVideo(ctx context.Context, set host.ModelSet, found map[string]string, getenv func(string) string, stderr io.Writer) {
 	logf := func(format string, args ...any) {
 		//unchecked: CLI diagnostics; the install's outcome is its exit code
 		fmt.Fprintln(stderr, "modelhostd models install: "+fmt.Sprintf(format, args...))
@@ -366,7 +368,7 @@ func recordPlacedVideo(set host.ModelSet, found map[string]string, getenv func(s
 		logf("no model store is named; the set's path reads are not recorded")
 		return
 	}
-	l, err := modelpack.OpenLoader(dir, modelpack.LoaderOptions{Name: "modelhost", Profile: "modelhost", Logf: logf})
+	l, err := modelpack.OpenLoader(dir, modelpack.LoaderOptions{Context: ctx, Name: "modelhost", Profile: "modelhost", Logf: logf})
 	if err != nil {
 		logf("the set's path reads are not recorded: %v", err)
 		return

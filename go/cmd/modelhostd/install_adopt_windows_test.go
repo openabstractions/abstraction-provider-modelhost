@@ -14,6 +14,7 @@ import (
 	"github.com/openabstractions/abstraction-identity/go/privatedir"
 
 	"github.com/openabstractions/abstraction-provider-modelhost/go/host"
+	"github.com/openabstractions/abstraction-provider-modelhost/go/reviewed"
 )
 
 // standInFiles writes one small file per pinned file of files into dir and
@@ -113,13 +114,13 @@ func installAdopts(t *testing.T, kind, set string, files func(dir string) []host
 // (MODELHOST-V2, identity ID-D3).
 func TestModelsInstallAdoptsTheSetFolder(t *testing.T) {
 	t.Run("sdcpp", func(t *testing.T) {
-		saved := host.ModelSets
-		t.Cleanup(func() { host.ModelSets = saved })
+		saved := reviewed.ModelSets
+		t.Cleanup(func() { reviewed.ModelSets = saved })
 		installAdopts(t, "sdcpp", "adopt-test-sdcpp", func(dir string) []host.VideoModelFile {
 			set := host.FastWan22TI2V5B
 			set.Name = "adopt-test-sdcpp"
 			set.Files = standInFiles(t, dir, set.Files)
-			host.ModelSets = append(append([]host.ModelSet(nil), saved...), set)
+			reviewed.ModelSets = append(append([]host.ModelSet(nil), saved...), set)
 			return set.Files
 		})
 	})

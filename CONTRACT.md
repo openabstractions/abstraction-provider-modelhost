@@ -129,7 +129,7 @@ SHA-256, and the size and SHA-256 of each of the 27 files the engine folder
 holds: 24 from the publisher archive and 3 of the Microsoft Visual C++
 runtime the publisher's build links to, deployed app-locally. The pin is
 the Windows x64 build of the `llama.cpp-vulkan` engine package's manifest
-(`go/host/packages/llama.cpp-vulkan/oa-engine.json`, provider kit KIT-PK2).
+(`go/reviewed/packages/llama.cpp-vulkan/oa-engine.json`, provider kit KIT-PK2).
 The package binds `http-path` with kit `llamacpp` and its reason. The
 provider admits `http-path` only with kit `llamacpp` and a build whose
 `review` is set. Every service its endpoint describes states the binding and
@@ -519,7 +519,7 @@ master-843-462d675, Windows x64 Vulkan: the publisher archive
 `sd-master-462d675-bin-win-vulkan-x64.zip` by size and SHA-256 and its 21
 files by size and SHA-256, the Windows x64 build of the
 `stable-diffusion.cpp-vulkan` engine package's manifest
-(`go/host/packages/stable-diffusion.cpp-vulkan/oa-engine.json`, provider kit
+(`go/reviewed/packages/stable-diffusion.cpp-vulkan/oa-engine.json`, provider kit
 KIT-PK2). OA's build of the same commit, the
 `stable-diffusion.cpp-oa-vulkan` package (adopters/sdcpp, binding
 `http-inherited`), installs from its archive with the same command into its
@@ -535,7 +535,7 @@ missing, unpinned or changed engine, and a platform with no pinned release,
 fail the video with reason `engine:none` before any lease.
 
 **[MODELHOST-V2] Model files are bound where they lie.** A video model set
-is one row of `VideoModelSets` (`go/host/videopin.go`): the name callers ask
+is one row of `VideoModelSets` (`go/reviewed/videopin.go`): the name callers ask
 for, its files by role, size and SHA-256, its reviewed switches, its preset
 and its bounds. `--video-model` names a row; a name no row carries exits 2.
 A new model is a new row and the review its `Review` field names. OA never
@@ -1072,6 +1072,22 @@ after `--idle`; the engine starts as KIT-PK4 gives, and the call travels to
 it as the same frame. A load that fails answers a Start with `unavailable`
 and the load's word.
 
+**[MODELHOST-P4] Leases come from the runtime that started the engine.**
+modelhostd leases only from the runtime that started it. check-share
+leases only from the scratch runtime named by process id and creation time,
+refuses the account's installed runtime, and takes only memory, card or npu
+resources.
+
+check-share's protocol with `engine check` is its standard streams and exit
+status. After the picture is written it prints one line, `drawn <package>`,
+and holds its lease until its standard input closes, then exits 0. Exit 1 is
+an engine or lease failure, 2 a usage error, and 3 a case that could not run;
+`engine check` reports 3 as incomplete and quotes modelhostd's last
+diagnostic line for every other failure. Tests:
+`TestCheckShareLeasesOnlyFromTheNamedScratchRuntime`,
+`TestCheckShareRefusesBeforeItInstalls`,
+`TestServePackageLeasesFromTheInstalledRuntimeThatStartedIt` (modelhostd).
+
 **[MODELHOST-P3] Speech audio is verified before it is kept.** The provider
 relays speech@1's audio pages as the engine sends them and keeps each
 operation's bytes in sequence. A completed end whose delivery names exactly
@@ -1081,6 +1097,17 @@ the runtime makes of a native speech delivery (inference INF-S7); any other
 completed end reads `unavailable` with reason `engine:delivery`. Held by:
 `go/service/ipcrelay_windows_test.go`
 (`TestModelhostRelaysAnOAIPCEnginePackage`).
+
+## Stored chat content
+
+**[MODELHOST-S1] Stored chat content streams to the engine.** The model host takes the
+`chat@3` request the runtime relays with its `message_lists` and part digests. It reads
+each list and part through `content-reader@1` 64 KiB at a time, as the runtime's relay of
+that request allows (storage STO-W20), and writes each message's text, reasoning, tool
+arguments and tool results onto `generate`'s `messages` and `texts` streams as it reads.
+It holds one decoded list and one read step per request. Every chat engine package takes
+`chat-engine@1` `generate`; the `chat@3` relay to an engine ends with B7 of
+`decisions/RULING-2026-12-22-requests-stream.md`.
 
 ## The rights
 

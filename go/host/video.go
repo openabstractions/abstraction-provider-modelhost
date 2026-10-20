@@ -83,7 +83,7 @@ func newVideoHost(h *Host, opts VideoOptions) (*videoHost, error) {
 	if opts.Model != setName {
 		return nil, fmt.Errorf("modelhost: the video model %q is not the model set %q", opts.Model, setName)
 	}
-	if err := opts.Engine.Set.valid(); err != nil {
+	if err := opts.Engine.Set.Valid(); err != nil {
 		return nil, fmt.Errorf("modelhost: %w", err)
 	}
 	if opts.Poll <= 0 {

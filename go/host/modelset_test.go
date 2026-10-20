@@ -26,7 +26,7 @@ func TestPictureSetListsUnderImageAlone(t *testing.T) {
 	if _, ok := ModelSetFor(router.ProfileVideo, ZImageTurbo.Name); ok {
 		t.Fatal("a video picker found the picture set")
 	}
-	if err := ZImageTurbo.valid(); err != nil {
+	if err := ZImageTurbo.Valid(); err != nil {
 		t.Fatal(err)
 	}
 }

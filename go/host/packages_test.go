@@ -19,11 +19,11 @@ import (
 func packageStore(t *testing.T) (*modelpack.Loader, *modelpack.Catalogue) {
 	t.Helper()
 	root := modelplace.ModelStoreIn(t.TempDir())
-	c, err := modelpack.OpenCatalogue(modelpack.CatalogueOptions{Dir: modelpack.Folders(root).Catalogue})
+	c, err := modelpack.OpenCatalogue(modelpack.CatalogueOptions{Context: t.Context(), Dir: modelpack.Folders(root).Catalogue})
 	if err != nil {
 		t.Fatal(err)
 	}
-	l, err := modelpack.OpenLoader(root, modelpack.LoaderOptions{Name: "modelhost"})
+	l, err := modelpack.OpenLoader(root, modelpack.LoaderOptions{Context: t.Context(), Name: "modelhost"})
 	if err != nil {
 		t.Fatal(err)
 	}

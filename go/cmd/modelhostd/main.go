@@ -120,6 +120,11 @@ Usage:
   modelhostd serve --media-package --endpoint NAME --model NAME [serve-package options]
                   serve image@1 from the bundled picture package installed
                   in the state folder
+  modelhostd check-share --runtime ENDPOINT --package DIR [options]
+                  the share case of "openabstractions engine check"
+  modelhostd check-package --package DIR
+                  open this platform's build of the package, as
+                  serve-package would, before any runtime starts
   modelhostd engine pin --json
   modelhostd engine install --media-package --archive ZIP [--state DIR]
   modelhostd engine install [--kind KIND] (--archive ZIP | --bundle ZIP) [--dir DIR] [--state DIR]
@@ -336,10 +341,11 @@ func main() {
 	// unloading or cancelling is how it is freed: this host keeps its places
 	// and admits no call by OS memory pressure.
 	listen.IgnoreMemoryPressure()
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr, os.Getenv))
+	os.Exit(runContext(context.Background(), os.Args[1:], os.Stdout, os.Stderr, os.Getenv))
 }
 
-func run(args []string, stdout, stderr io.Writer, getenv func(string) string) int {
+// runContext runs one modelhostd command under ctx, the program's root.
+func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, getenv func(string) string) int {
 	if len(args) == 0 {
 		if _, err := io.WriteString(stdout, usage); err != nil {
 			return 1
@@ -364,6 +370,10 @@ func run(args []string, stdout, stderr io.Writer, getenv func(string) string) in
 		return runServeMode(args[1:], stdout, stderr, getenv, true, programfiles.RefuseElevated)
 	case "serve-package":
 		return runServePackage(args[1:], stdout, stderr, getenv, false)
+	case "check-share":
+		return runCheckShare(ctx, args[1:], os.Stdin, stdout, stderr)
+	case "check-package":
+		return runCheckPackage(args[1:], stdout, stderr)
 	case "engine":
 		return runEngine(args[1:], stdout, stderr, programfiles.RefuseElevated)
 	case "models":
@@ -526,6 +536,9 @@ func runServe(args []string, stdout, stderr io.Writer, getenv func(string) strin
 }
 
 func runServeMode(args []string, stdout, stderr io.Writer, getenv func(string) string, declare bool, refuseInstall func() error) int {
+	// ctx is the host's lifetime, ended by an interrupt.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
 	if wantsHelp(args) {
 		if _, err := io.WriteString(stdout, usage); err != nil {
 			return 1
@@ -748,10 +761,22 @@ func runServeMode(args []string, stdout, stderr io.Writer, getenv func(string) s
 	removeEngineLogs(state, logger)
 	// The runtime's own lease and config services are verified as the
 	// serving runtime, so their observations park (IPC-A5).
-	runtimeServer := providerhost.RuntimeServer(getenv)
+	runtimeServer := startingRuntime(getenv)
 	leaseServer := runtimeServer
 	if leaseEndpoint != getenv("ABSTRACTION_RESOURCE_ENDPOINT") {
-		leaseServer = nil
+		// A lease endpoint other than the one the runtime handed over is
+		// still served by the runtime that started this provider.
+		if runtimeServer == nil {
+			//unchecked: CLI output; the exit status carries the outcome
+			fmt.Fprintln(stderr, "modelhostd serve: resource endpoint: the runtime that started this provider could not be verified")
+			return 1
+		}
+		var err error
+		if leaseServer, err = (leaseRuntime{endpoint: leaseEndpoint, program: runtimeServer.Program, process: *runtimeServer.Process}).verify(false); err != nil {
+			//unchecked: CLI output; the exit status carries the outcome
+			fmt.Fprintf(stderr, "modelhostd serve: resource endpoint: %v\n", err)
+			return 1
+		}
 	}
 	leases := resource.NewWithTransport(listen.FrameClient{Endpoint: leaseEndpoint, Server: leaseServer})
 	hostLeases := &serveLeases{serveLeaseService: leases}
@@ -863,7 +888,7 @@ func runServeMode(args []string, stdout, stderr io.Writer, getenv func(string) s
 		OnError:      report,
 		OnEngineExit: engineExitReport(stderr, logger),
 		Video:        video,
-		Packages:     modelPackages(*modelStore, logger),
+		Packages:     modelPackages(ctx, *modelStore, logger),
 	})
 	if err != nil {
 		//unchecked: the construction failure is reported below
@@ -941,8 +966,6 @@ func runServeMode(args []string, stdout, stderr io.Writer, getenv func(string) s
 		//unchecked: callback has no return path; a failed diagnostic cannot turn a failed call into success
 		fmt.Fprintf(stderr, "modelhostd serve: call: %v\n", err)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
 	done := make(chan struct{})
 	go func() { defer close(done); model.Run(ctx) }()
 	needsDone := make(chan struct{})
@@ -1380,12 +1403,12 @@ const factsReadBound = 10 * time.Second
 // plain file stays and no package of it is built (INF-MP16). A store the
 // runtime has not made yet, or one that cannot be opened, records nothing,
 // with one log line.
-func modelPackages(dir string, logger *slog.Logger) *modelpack.Loader {
+func modelPackages(ctx context.Context, dir string, logger *slog.Logger) *modelpack.Loader {
 	if dir == "" {
 		logger.Info("model packages: no model store is named; path reads are not recorded")
 		return nil
 	}
-	l, err := modelpack.OpenLoader(dir, modelpack.LoaderOptions{Name: "modelhost", Profile: "modelhost",
+	l, err := modelpack.OpenLoader(dir, modelpack.LoaderOptions{Context: ctx, Name: "modelhost", Profile: "modelhost",
 		Logf: func(format string, args ...any) { logger.Info(fmt.Sprintf(format, args...)) }})
 	if err != nil {
 		logger.Info("model packages: path reads are not recorded", "error", err)

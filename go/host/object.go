@@ -24,6 +24,9 @@ import (
 // provider asks it for a whole file.
 type Source = bridge.Source
 
+// Accepts names the bindings a Source caller takes.
+type Accepts = bridge.Accepts
+
 // An Object is one weight file as that seam reports it: its store, its id,
 // its binding with the absolute path of a file, and its size.
 type Object = bridge.Object
