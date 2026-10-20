@@ -15,7 +15,7 @@ import (
 	"fmt"
 	"github.com/openabstractions/abstraction-facade/go-core/crashoutput"
 	timestampwire "github.com/openabstractions/abstraction-job/go/rec"
-	loan "github.com/openabstractions/abstraction-storage/go/abstraction/storage/loan"
+	lend2 "github.com/openabstractions/abstraction-storage/go/abstraction/storage/lend2"
 	"io"
 	"log/slog"
 	"os"
@@ -68,11 +68,11 @@ unchanged while the engine runs. Without --engine, when the path names no
 file, and when the folder differs from the pin in any file, every call is
 refused engine:none.
 
-The pinned release on Windows x64 is llama.cpp b10825, Vulkan:
-  archive  llama-b10825-bin-win-vulkan-x64.zip, 35227898 bytes
-  SHA-256  8907e5f3b74cb57d93fd94e187a87d85be24dc64e3b0ff2bc1b287da17b31446
-  from     https://github.com/ggml-org/llama.cpp/releases/download/b10825/
-  bundle   reduced ZIP with exactly the reviewed files of that archive and
+The pinned release on Windows x64 is OA's llama.cpp build b13171-oa.1, Vulkan:
+  source   llama.cpp b13171, commit 88405c1afe4557e6e90e078650d94d61a3a568aa,
+           with adopters/llamacpp/oa-native.patch
+  archive  the build ZIP llama-b13171-oa.1-build-win-vulkan-x64.zip
+  bundle   reduced ZIP with exactly the reviewed files of that build and
            3 app-local Microsoft Visual C++ runtime files; see
            modelhostd engine pin --json for its name, size and SHA-256
 No other platform has a reviewed release; there every call is refused.
@@ -117,7 +117,11 @@ Usage:
                     [--video-engine-arg ARG]... [--video-time-limit DURATION]
                     [--video-ready DURATION]
                     [--video-memory-limit BYTES]]
+  modelhostd serve --media-package --endpoint NAME --model NAME [serve-package options]
+                  serve image@1 from the bundled picture package installed
+                  in the state folder
   modelhostd engine pin --json
+  modelhostd engine install --media-package --archive ZIP [--state DIR]
   modelhostd engine install [--kind KIND] (--archive ZIP | --bundle ZIP) [--dir DIR] [--state DIR]
   modelhostd engine check [--kind KIND] --engine PATH [--engine-arg ARG]... [--state DIR]
   modelhostd engine unlock [--kind KIND] [--dir DIR] [--state DIR]
@@ -189,8 +193,8 @@ GPU faults: serve reads the Windows driver-reset and standby records
 506/507) and each engine's own device-lost line. On a reset it stops every
 engine it runs and releases their leases, fails the running request gpu:reset
 and pauses an identical request (10 minutes, doubling; held after three until
-cleared), and reloads only once the adapter is listed again. In Modern
-Standby no new load starts. While a video runs it holds the wake lease. It
+cleared), and reloads only once the adapter is listed again. GPU work runs
+with the display off. While a video runs it holds the wake lease. It
 never changes the Windows TDR settings (resource CONTRACT.md RES-G7).
 
 Options:
@@ -216,11 +220,10 @@ Options:
                            a listener or reaches the network (--rpc, --lora,
                            --host, --path, -hf, --model-url, --tools and
                            every other) is refused by name. Under a card
-                           lease the engine starts with --no-mmap and its
-                           own --fit layer count, under a memory lease with
-                           --n-gpu-layers 0; a given
-                           --n-gpu-layers, --load-mode, --mmap, --no-mmap or
-                           --mlock replaces that default
+                           lease the engine starts with --load-mode none and
+                           its own --fit layer count, under a memory lease
+                           with --n-gpu-layers 0; a given --n-gpu-layers or
+                           --load-mode replaces that default
   --embeddings             start the engine with embeddings and publish
                            abstraction.inference/embed@1 beside chat@1
   --model NAME=STORE/OBJECT
@@ -344,11 +347,17 @@ func run(args []string, stdout, stderr io.Writer, getenv func(string) string) in
 		}
 		return 0
 	case "serve":
+		if rest, ok := mediaPackageArgs(args[1:]); ok {
+			return runServePackage(rest, stdout, stderr, getenv, true)
+		}
 		return runServe(args[1:], stdout, stderr, getenv)
 	case "declare":
+		if rest, ok := mediaPackageArgs(args[1:]); ok {
+			return runDeclareMedia(rest, stdout, stderr)
+		}
 		return runServeMode(args[1:], stdout, stderr, getenv, true, programfiles.RefuseElevated)
 	case "serve-package":
-		return runServePackage(args[1:], stdout, stderr, getenv)
+		return runServePackage(args[1:], stdout, stderr, getenv, false)
 	case "engine":
 		return runEngine(args[1:], stdout, stderr, programfiles.RefuseElevated)
 	case "models":
@@ -778,7 +787,7 @@ func runServeMode(args []string, stdout, stderr io.Writer, getenv func(string) s
 	}
 	if *videoModel != "" {
 		videoPin, _ := host.PinnedVideoEngine(runtime.GOOS, runtime.GOARCH)
-		set, ok := host.VideoModelSetNamed(*videoModel)
+		set, ok := host.ModelSetFor(router.ProfileVideo, *videoModel)
 		if !ok {
 			//unchecked: CLI output; the process exit code, not a returned error, already reports the outcome
 			fmt.Fprintf(stderr, "modelhostd serve: no reviewed sdcpp video model set is named %q\n", *videoModel)
@@ -1103,6 +1112,8 @@ func statePath(dir string) (string, error) {
 
 // runEngine stages and releases the pinned engine folder (VISION 2026-10-01).
 func runEngine(args []string, stdout, stderr io.Writer, refuseInstall func() error) int {
+	// The one context of this engine command.
+	ctx := context.Background()
 	if len(args) == 0 || wantsHelp(args) || args[0] == "help" {
 		if _, err := io.WriteString(stdout, usage); err != nil {
 			return 1
@@ -1122,6 +1133,7 @@ func runEngine(args []string, stdout, stderr io.Writer, refuseInstall func() err
 	kind := fs.String("kind", kindLlamaCpp, "")
 	source := fs.String("source", "", "")
 	setName := fs.String("set", "", "")
+	media := fs.Bool("media-package", false, "")
 	var engineArgs repeated
 	fs.Var(&engineArgs, "engine-arg", "")
 	if err := fs.Parse(args[1:]); err != nil {
@@ -1134,6 +1146,12 @@ func runEngine(args []string, stdout, stderr io.Writer, refuseInstall func() err
 	}
 	if fs.NArg() != 0 {
 		return fail(2, "unexpected arguments %q", fs.Args())
+	}
+	if *media {
+		if args[0] != "install" || *bundle != "" || *dir != "" || *engine != "" || len(engineArgs) > 0 {
+			return fail(2, "--media-package belongs to engine install with --archive and --state alone")
+		}
+		return installMediaPackage(ctx, *archive, *stateDir, stdout, fail, refuseInstall)
 	}
 	if len(engineArgs) > 0 && args[0] != "check" {
 		return fail(2, "--engine-arg belongs to engine check and serve")
@@ -1223,10 +1241,10 @@ func runEngine(args []string, stdout, stderr io.Writer, refuseInstall func() err
 		verifier := programfiles.NewVerifier(programfiles.Options{})
 		var program string
 		if *bundle != "" {
-			program, err = host.InstallBundledEngine(context.Background(), verifier,
+			program, err = host.InstallBundledEngine(ctx, verifier,
 				pin, source, target, host.EngineRecord(state, pin))
 		} else {
-			program, err = host.InstallEngine(context.Background(), verifier,
+			program, err = host.InstallEngine(ctx, verifier,
 				pin, source, target, host.EngineRecord(state, pin))
 		}
 		if err != nil {
@@ -1245,7 +1263,7 @@ func runEngine(args []string, stdout, stderr io.Writer, refuseInstall func() err
 		if err != nil {
 			return fail(2, "%v", err)
 		}
-		if err := host.CheckEngine(context.Background(), *engine, host.EngineRecord(state, pin)); err != nil {
+		if err := host.CheckEngine(ctx, *engine, host.EngineRecord(state, pin)); err != nil {
 			return fail(1, "%v", err)
 		}
 		//unchecked: CLI output; the process exit code, not a returned error, already reports the outcome
@@ -1298,7 +1316,7 @@ func runEngine(args []string, stdout, stderr io.Writer, refuseInstall func() err
 // residencyd beside this program; nil for an empty name. An engine whose pin
 // takes loans borrows its model there (KIT-MB7); a lender that does not
 // answer leaves every launch on the model file.
-func residencyBorrowing(name string) (loan.Borrowing, error) {
+func residencyBorrowing(name string) (lend2.Lending, error) {
 	if name == "" {
 		return nil, nil
 	}

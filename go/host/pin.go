@@ -27,7 +27,7 @@ import (
 // enginefiles refuses a missing, changed or extra file before each start
 // (inference CONTRACT.md INF-F1..INF-F4).
 type EnginePin struct {
-	// Release is the engine release, for example "b10825-oa.1".
+	// Release is the engine release, for example "b13171-oa.1".
 	Release string
 	// Archive is the build ZIP's name, ArchiveURL where it is published (empty
 	// for OA's build, which is never downloaded).
@@ -59,9 +59,13 @@ type EnginePin struct {
 	// SlotState is what a slot file this build saves holds, from the
 	// package profile's slot_state: "target+draft" when a launch with a
 	// draft context writes the draft's state beside the target's (a
-	// <file>.draft sidecar), and empty for the target's alone. A launch with
+	// <file>.draft sidecar), "target+draft-inline" when the slot file holds
+	// both, and empty for the target's alone. A launch with
 	// a draft context keeps a persisted prompt cache only with both.
 	SlotState string
+	// PrefillShare is true for a build that takes --prefill-share, from the
+	// package profile's prefill_share.
+	PrefillShare bool
 	// Targets are the graphics families the build's device code is built
 	// for (EngineManifest builds[].targets); empty runs on any. A computer
 	// whose graphics hold none of them gets no launch (fits).

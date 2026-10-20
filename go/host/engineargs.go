@@ -11,7 +11,7 @@ import (
 )
 
 // ErrEngineArgument reports a llama-server argument outside the reviewed list
-// (CONTRACT.md MODELHOST-L5; b10825 review condition 2).
+// (CONTRACT.md MODELHOST-L5; b10825 review condition 2, kept by the b13171 review).
 var ErrEngineArgument = errors.New("modelhost: engine argument outside the reviewed list")
 
 // engineFlag is one llama-server option a person may add. value is nil for a
@@ -20,15 +20,18 @@ type engineFlag struct {
 	value func(string) bool
 }
 
-// engineFlags are the llama-server options of b10825 (common/arg.cpp) a person
+// engineFlags are the llama-server options of b13171 (common/arg.cpp) a person
 // may add with --engine-arg, under their long names. Each one sizes, places
 // or schedules the model this provider already chose, or turns a feature off:
 // --spec-type admits only draft-mtp, the model's own draft head, and
 // --spec-draft-n-max bounds its draft length to 1..8; every option that names
 // a draft model (--model-draft, -md, --hf-repo-draft, -hfd) or a lookup cache
-// file is refused. --load-mode, --mmap and --no-mmap choose how the engine
-// reads the model file this provider named, so a person can replace the
-// placement default (MODELHOST-L9).
+// file is refused. --load-mode chooses how the engine reads the model file
+// this provider named, so a person can replace the placement default
+// (MODELHOST-L9); --lazy-mode chooses whether the rows of a large table the
+// model marks, such as Qwen4's per-layer n-gram embeddings, stay resident or
+// are read from that file on demand. b13122 removed --mmap, --no-mmap and
+// --mlock in favour of --load-mode.
 // None loads code, reads or writes a file a person names, opens a listener,
 // or reaches the network. Everything else is refused, including every option
 // the b10825 review's condition 2 names (--host, --rpc, --tools, --agent, the
@@ -39,8 +42,9 @@ type engineFlag struct {
 // --chat-template-file, --api-key-file, --ssl-*, --mmproj, --grammar-file),
 // --chat-template, whose value is a Jinja template, and the options this
 // provider sets itself (--model, --host, --port, --alias, --embeddings,
-// --no-webui, --cache-ram, --ctx-checkpoints, --cache-reuse). The provider
-// owns cache sizing and its Resource lease accounting.
+// --no-webui, --cache-ram, --ctx-checkpoints, --cache-reuse, --prefill-share).
+// The provider owns cache sizing, its Resource lease accounting and how slots
+// share engine steps.
 var engineFlags = map[string]engineFlag{
 	"--ctx-size":              {atLeast(0)},
 	"--n-predict":             {atLeast(-2)},
@@ -69,9 +73,7 @@ var engineFlags = map[string]engineFlag{
 	"--cont-batching":         {},
 	"--no-cont-batching":      {},
 	"--load-mode":             {oneOf("auto", "none", "mmap", "mlock", "mmap+mlock", "dio")},
-	"--mlock":                 {},
-	"--mmap":                  {},
-	"--no-mmap":               {},
+	"--lazy-mode":             {oneOf("on", "auto", "off")},
 	"--no-kv-offload":         {},
 	"--kv-unified":            {},
 	"--swa-full":              {},
@@ -92,7 +94,7 @@ var engineFlagNames = map[string]string{
 	"-ctk": "--cache-type-k", "-ctv": "--cache-type-v", "-to": "--timeout",
 	"-s": "--seed", "-lv": "--log-verbosity", "--verbosity": "--log-verbosity",
 	"-cb": "--cont-batching", "-nocb": "--no-cont-batching", "-nkvo": "--no-kv-offload",
-	"-kvu": "--kv-unified",
+	"-kvu": "--kv-unified", "-lm": "--load-mode", "-lzm": "--lazy-mode",
 }
 
 var cacheTypes = []string{"f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"}
@@ -132,8 +134,8 @@ const (
 )
 
 // loadFlags are the reviewed options that choose how llama-server reads the
-// model file. b10825 reads them as one setting, the last one given winning.
-var loadFlags = []string{"--load-mode", "--mmap", "--no-mmap", "--mlock"}
+// model file: b13171 has one, --load-mode.
+var loadFlags = []string{"--load-mode"}
 
 // enginePlacement is the placement a llama-server engine starts with under a
 // lease of resource for a model file of size bytes (CONTRACT.md
@@ -142,7 +144,8 @@ var loadFlags = []string{"--load-mode", "--mmap", "--no-mmap", "--mlock"}
 // configured are the person's arguments in canonical form (EngineArguments);
 // an option they set is never defaulted.
 //
-//   - A card lease reads the file into the engine's own buffers: --no-mmap.
+//   - A card lease reads the file into the engine's own buffers:
+//     --load-mode none.
 //     The layer count is left to the engine's --fit, which places what fits
 //     the device memory it measures, so a discrete card smaller than the
 //     model keeps a partial offload.
@@ -172,7 +175,7 @@ func enginePlacement(resource string, size int64, configured []string) []string 
 		out = append(out, "--n-gpu-layers", layers)
 	}
 	if unmapped && !set(loadFlags...) {
-		out = append(out, "--no-mmap")
+		out = append(out, "--load-mode", "none")
 	}
 	return out
 }

@@ -15,9 +15,9 @@ import (
 
 // The LTX-2.5 row pins each file by name, role, size, SHA-256 and a Hugging
 // Face source at the reviewed revision (LTX addendum's file table, and the
-// Q8_0 encoder of its condition 3a), and is a valid set of VideoModelSets.
+// Q8_0 encoder of its condition 3a), and is a valid set of ModelSets.
 func TestLTXSetIsPinnedBySizeDigestAndSource(t *testing.T) {
-	set, ok := VideoModelSetNamed("ltx-2.5")
+	set, ok := ModelSetNamed("ltx-2.5")
 	if !ok || set.DisplayTitle() != "LTX-2.5 (video with sound)" || set.Review != ltxReview {
 		t.Fatalf("the ltx-2.5 row is %+v", set)
 	}

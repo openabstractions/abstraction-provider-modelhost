@@ -56,14 +56,17 @@ var logicalEndpoint = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,63}$`)
 // videoContract is the service the sd-server engine serves.
 const videoContract = "abstraction.inference/video@1"
 
+// imageContract is the picture service the model host's sd.cpp engine serves.
+const imageContract = "abstraction.inference/image@1"
+
 // Facts reports exact configured model/engine associations. An empty engine
 // configuration leaves the chat selection unknown. A facet that serves video
-// names the sdcpp engine, so the runtime has an engine to show the binding
+// or pictures names the sdcpp engine, so the runtime has an engine to show the binding
 // its description states on. Version and installed state remain unknown
 // even when configuration names an engine executable.
 func Facts(facet registration.ProviderFacet, engine string, models []Model) ([]registration.EngineFact, []registration.ModelRecipe) {
 	var engines []registration.EngineFact
-	if slices.Contains(facet.Services, videoContract) {
+	if slices.Contains(facet.Services, videoContract) || slices.Contains(facet.Services, imageContract) {
 		engines = append(engines, registration.EngineFact{ID: "sdcpp", Name: "stable-diffusion.cpp"})
 	}
 	if engine == "" {

@@ -46,7 +46,7 @@ func requireSocketOwnerTables(t *testing.T) {
 // folder and places a three-file model set where it was downloaded.
 func stagedVideoEngine(t *testing.T) host.VideoEngine {
 	t.Helper()
-	set := host.VideoModelSet{Name: "fastwan2.2-ti2v-5b", Preset: host.FastWanPreset, Sizes: host.FastWan22TI2V5B.Sizes,
+	set := host.ModelSet{Name: "fastwan2.2-ti2v-5b", Modality: "video", Preset: host.FastWanPreset, Sizes: host.FastWan22TI2V5B.Sizes,
 		MaxFrames: 121, MaxFPS: 30, FirstFrame: host.FirstFrameOptional}
 	for _, f := range []struct{ name, role string }{{"d.gguf", host.RoleDiffusionModel}, {"e.gguf", host.RoleT5XXL}, {"t.safetensors", host.RoleTAE}} {
 		set.Files = append(set.Files, host.VideoModelFile{Name: f.name, Role: f.role})
@@ -57,7 +57,7 @@ func stagedVideoEngine(t *testing.T) host.VideoEngine {
 // stagedVideoEngineFor stages the stand-in sd-server and a stand-in file
 // for each of set's files, under its name and role, pinned by the stand-in's
 // size and digest; the rest of the set's row is kept.
-func stagedVideoEngineFor(t *testing.T, set host.VideoModelSet) host.VideoEngine {
+func stagedVideoEngineFor(t *testing.T, set host.ModelSet) host.VideoEngine {
 	t.Helper()
 	// Placed model paths follow no symbolic link (INF-F7); macOS's
 	// temporary folder is under one.

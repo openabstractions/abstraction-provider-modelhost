@@ -283,16 +283,33 @@ func planArguments(configured []string, entry modelwire.FitEntry, plan enginePla
 		args = append(args, "--parallel", strconv.Itoa(plan.slots))
 	}
 	// Provider-owned optimization for the catalogue's reviewed MTP weights
-	// (first-run DECISION section 2, measured 2026-10-06). No store supplies
+	// (first-run DECISION section 2, measured 2026-10-06; Qwen4's three
+	// draft tokens from the Hugging Face Qwen4 post). No store supplies
 	// flags. An explicit speculation mode keeps its entire operator choice.
-	if entry.Family == "qwen3.6-35b-a3b" && !flags["--spec-type"] {
+	if slices.Contains(mtpFamilies, entry.Family) && !flags["--spec-type"] {
 		args = append(args, "--spec-type", "draft-mtp")
 		if !flags["--spec-draft-n-max"] {
 			args = append(args, "--spec-draft-n-max", "3")
 		}
 	}
+	// Qwen4's per-layer n-gram table (20.5B values) is read row by row from
+	// the model's mapping. llama.cpp's automatic mode keeps it resident
+	// under --load-mode none on a device without mmap support, such as the
+	// Radeon 8060S. Unmeasured on b13122 until the coordinator's build. An
+	// operator's own --lazy-mode keeps their choice.
+	if slices.Contains(lazyTableFamilies, entry.Family) && !flags["--lazy-mode"] {
+		args = append(args, "--lazy-mode", "on")
+	}
 	return args
 }
+
+// mtpFamilies are the catalogue families whose reviewed file carries its own
+// MTP draft layer.
+var mtpFamilies = []string{"qwen3.6-35b-a3b", "qwen4-35b-a3b"}
+
+// lazyTableFamilies are the catalogue families with a per-layer table that
+// llama.cpp reads on demand (--lazy-mode).
+var lazyTableFamilies = []string{"qwen4-35b-a3b"}
 
 // residentPlanSlots is plan's slots when the final arguments carry exactly
 // its --parallel and --ctx-size pair without unified KV, and zero otherwise.

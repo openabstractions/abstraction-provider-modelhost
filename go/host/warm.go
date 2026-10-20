@@ -142,7 +142,7 @@ var warmRoleOrder = []string{RoleLLM, RoleT5XXL, RoleDiffusionModel, RoleAudioVA
 
 // warmOrder is set's held files in warmRoleOrder; where maps each file name
 // to its held final path.
-func warmOrder(set VideoModelSet, where map[string]string) []string {
+func warmOrder(set ModelSet, where map[string]string) []string {
 	var out []string
 	for _, role := range warmRoleOrder {
 		for _, f := range set.Files {

@@ -22,13 +22,16 @@ import (
 	"github.com/openabstractions/abstraction-provider-kit/go/enginelaunch"
 	"github.com/openabstractions/abstraction-provider-kit/go/engineproc"
 	"github.com/openabstractions/abstraction-resource/go/holder"
-	loan "github.com/openabstractions/abstraction-storage/go/abstraction/storage/loan"
+	lend2 "github.com/openabstractions/abstraction-storage/go/abstraction/storage/lend2"
 )
 
 // An IPCPackage is an engine package whose binding is oa-ipc (architect
 // ruling 47, choices 14 and 16): its engine serves the contracts in serves
 // over OA's frame protocol on the endpoint it inherits, oa-endpoint:<N>, and
-// opens no port. Modelhost launches it from its manifest (KIT-PK4).
+// opens no port. Modelhost launches it from its manifest (KIT-PK4). A
+// package whose binding is oa-engine serves the engine base and its types on
+// the channel its launcher hands it, and modelhost serves each type's app
+// contract.
 type IPCPackage struct {
 	Manifest *engine.EngineManifest
 	// Pin is the build for this platform as an engine pin; its files are the
@@ -61,8 +64,8 @@ func OpenIPCPackage(dir, goos, goarch string) (*IPCPackage, error) {
 	if err != nil {
 		return nil, err
 	}
-	if m.Binding.Kind != engine.EngineBindingKindOAIPC {
-		return nil, fmt.Errorf("the engine package %s binds %s; this launcher starts oa-ipc packages", m.Name, m.Binding.Kind)
+	if m.Binding.Kind != engine.EngineBindingKindOAIPC && m.Binding.Kind != engine.EngineBindingKindOAEngine {
+		return nil, fmt.Errorf("the engine package %s binds %s; this launcher starts oa-ipc and oa-engine packages", m.Name, m.Binding.Kind)
 	}
 	if m.Binding.Kit != nil && !slices.Contains(ipcKits, *m.Binding.Kit) {
 		return nil, fmt.Errorf("the engine package %s names the %s kit binding, which this launcher does not start over OA IPC", m.Name, *m.Binding.Kit)
@@ -104,6 +107,31 @@ func buildFolder(b engine.EngineBuild) string { return b.OS + "-" + b.Arch + "-"
 // Name is the package's name.
 func (p *IPCPackage) Name() string { return p.Manifest.Name }
 
+// OnChannel reports whether the package's engine serves the engine base on
+// the channel its launcher hands it (binding oa-engine).
+func (p *IPCPackage) OnChannel() bool {
+	return p.Manifest.Binding.Kind == engine.EngineBindingKindOAEngine
+}
+
+// appContracts is the app contract modelhost serves for each engine type.
+var appContracts = map[string]string{"abstraction.inference/chat-engine@1": "abstraction.inference/chat@3"}
+
+// Contracts are the contracts callers reach through the package: serves of
+// an oa-ipc package, and each engine type's app contract of an oa-engine
+// package.
+func (p *IPCPackage) Contracts() []string {
+	if !p.OnChannel() {
+		return p.Manifest.Serves
+	}
+	var out []string
+	for _, contract := range p.Manifest.Serves {
+		if app, ok := appContracts[contract]; ok {
+			out = append(out, app)
+		}
+	}
+	return out
+}
+
 // part is the manifest's shape of role, or false.
 func (p *IPCPackage) part(role string) (engine.PartShape, bool) {
 	i := slices.IndexFunc(p.Manifest.Parts, func(s engine.PartShape) bool { return s.Role == role })
@@ -140,10 +168,13 @@ func (p *IPCPackage) placeholders(each func(group int, word, name string) error)
 
 // checkArguments refuses a placeholder this launcher cannot fill: it fills
 // {endpoint}, {part:<role>} of a part the manifest declares, and
-// {option:<name>} (design 3.3).
+// {option:<name>} (design 3.3). An oa-engine package takes its channel and
+// model from its launcher, and only {option:<name>}.
 func (p *IPCPackage) checkArguments() error {
 	return p.placeholders(func(_ int, word, name string) error {
 		switch {
+		case p.OnChannel() && !strings.HasPrefix(name, "option:"):
+			return fmt.Errorf("the engine package %s argument %q uses {%s}; an oa-engine package takes its channel and model from its launcher", p.Name(), word, name)
 		case name == "endpoint":
 		case strings.HasPrefix(name, "part:"):
 			if _, ok := p.part(strings.TrimPrefix(name, "part:")); !ok {
@@ -320,7 +351,13 @@ type IPCEngineOptions struct {
 	Options map[string]string
 	// Borrowing is model residency (loan@1). A part whose shape takes a
 	// loan and whose source names a model is lent through it.
-	Borrowing loan.Borrowing
+	Borrowing lend2.Lending
+	// Set is a model set's manifest id. Its parts are borrowed with one loan
+	// of that manifest; Parts give their files where the loan fails.
+	Set string
+	// Context is the provider's serving context; the chat turns of an
+	// oa-engine package's launch end with it or with the launch.
+	Context context.Context
 	// gpuFamilies reads this computer's graphics families for the build's
 	// targets; nil reads gpufamily.Machine. Only tests set it.
 	gpuFamilies func() ([]string, error)
@@ -349,8 +386,13 @@ type IPCEngine struct {
 
 type ipcLaunch struct {
 	holder.Owned
-	process  *engineproc.Process
-	client   listen.FrameClient
+	process *engineproc.Process
+	client  listen.FrameClient
+	// chat serves chat@3 on an oa-engine launch's channel once its model
+	// is loaded.
+	chat *ChatService
+	// loaded is an oa-engine launch whose engine has loaded its model.
+	loaded   bool
 	startErr error
 	cleaned  chan struct{}
 	stopMu   sync.Mutex
@@ -408,6 +450,9 @@ func NewIPCEngine(opts IPCEngineOptions) (*IPCEngine, error) {
 	if opts.Package == nil || opts.Files == nil || !filepath.IsAbs(opts.Tree.Root) || !filepath.IsAbs(opts.Temp) {
 		return nil, errors.New("modelhost: an oa-ipc engine needs its package, verifier, installed tree and temporary folder")
 	}
+	if opts.Package.OnChannel() && opts.Context == nil {
+		return nil, errors.New("modelhost: an oa-engine package needs the provider's serving context")
+	}
 	if opts.Ready <= 0 {
 		opts.Ready = DefaultReady
 	}
@@ -426,6 +471,17 @@ func (e *IPCEngine) Client() (listen.FrameClient, bool) {
 		return listen.FrameClient{}, false
 	}
 	return e.running.client, true
+}
+
+// Chat is the running oa-engine launch's chat@3 service, or false when no
+// launch has loaded its model.
+func (e *IPCEngine) Chat() (*ChatService, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.running == nil || e.running.startErr != nil || e.running.process.Gone() || e.running.chat == nil {
+		return nil, false
+	}
+	return e.running.chat, true
 }
 
 // Process is the running launch's process, or nil.
@@ -475,6 +531,9 @@ func (e *IPCEngine) Start(ctx context.Context) (holder.Owned, error) {
 	hold, err := e.opts.Files.Launch(ctx, e.opts.Tree)
 	if err != nil {
 		return nil, refuse(NoEngine, "the engine package %s's installed files: %v", p.Name(), err)
+	}
+	if p.OnChannel() {
+		return e.startOnChannel(hold)
 	}
 	parent := e.opts.Sockets
 	if parent == "" {
@@ -580,10 +639,12 @@ func (e *IPCEngine) cleanLaunch(launch *ipcLaunch, exited <-chan struct{}, clean
 }
 
 // lend is each part's argument for one launch, and the loans made for it.
-// A part whose shape takes a mapping or device loan and whose source names
-// a model is borrowed from residency; a part whose shape takes path, or
-// whose loan fails with a path to fall back to, is its path. A failed loan
-// is reported. On error nothing stays open.
+// With a set, residency lends the set's manifest once and each part whose
+// shape takes a mapping gets its own document of that loan, the entry of its
+// role (SetEntryRole). Otherwise a part whose shape takes a mapping or device
+// loan and whose source names a model is borrowed from residency. A part
+// whose shape takes path, or whose loan fails with a path to fall back to,
+// is its path. A failed loan is reported. On error nothing stays open.
 func (e *IPCEngine) lend(p *IPCPackage) (map[string]string, []*engineLoan, error) {
 	parts := map[string]string{}
 	var loans []*engineLoan
@@ -593,7 +654,20 @@ func (e *IPCEngine) lend(p *IPCPackage) (map[string]string, []*engineLoan, error
 		}
 		return nil, nil, err
 	}
+	if e.opts.Set != "" {
+		lent, err := e.lendSet(p)
+		if err != nil {
+			e.report(fmt.Errorf("the engine package %s's set is read from its files: %w", p.Name(), err))
+		}
+		for role, l := range lent {
+			loans = append(loans, l)
+			parts[role] = l.argument
+		}
+	}
 	for role, source := range e.opts.Parts {
+		if _, ok := parts[role]; ok {
+			continue
+		}
 		shape, ok := p.part(role)
 		if !ok {
 			return fail(refuse(NoEngine, "the engine package %s declares no %s part", p.Name(), role))
@@ -605,7 +679,7 @@ func (e *IPCEngine) lend(p *IPCPackage) (map[string]string, []*engineLoan, error
 				parts[role] = l.argument
 				continue
 			}
-			if source.Path == "" {
+			if source.Path == "" || errors.Is(err, errBorrowRefused) {
 				return fail(refuse(NoEngine, "the engine package %s's %s part: %v", p.Name(), role, err))
 			}
 			e.report(fmt.Errorf("the engine package %s's %s part is read from its file: %w", p.Name(), role, err))
@@ -618,23 +692,68 @@ func (e *IPCEngine) lend(p *IPCPackage) (map[string]string, []*engineLoan, error
 	return parts, loans, nil
 }
 
+// lendSet borrows the set's manifest once and gives each of the package's
+// mapping parts that the set lists its own document of the loan.
+func (e *IPCEngine) lendSet(p *IPCPackage) (map[string]*engineLoan, error) {
+	if e.opts.Borrowing == nil {
+		return nil, errors.New("model residency is not installed beside the model host")
+	}
+	var roles []string
+	entries := map[string]string{}
+	for role := range e.opts.Parts {
+		shape, ok := p.part(role)
+		if accepts, _ := loanDeliveries(shape); ok && len(accepts) > 0 {
+			roles = append(roles, role)
+		}
+	}
+	slices.Sort(roles)
+	for _, role := range roles {
+		entries[SetEntryRole(role)] = role
+	}
+	launch := p.Name()
+	for len(launch) > 128 {
+		_, size := utf8.DecodeLastRuneInString(launch)
+		launch = launch[:len(launch)-size]
+	}
+	result, err := e.opts.Borrowing.Lend("", e.opts.Set, launch, []lend2.Delivery{lend2.DeliveryMapping}, nil, "")
+	if err != nil {
+		return nil, fmt.Errorf("borrow %s: %w", e.opts.Set, err)
+	}
+	if result.Outcome != lend2.LendOutcomeLent || result.Loan == nil {
+		return nil, fmt.Errorf("borrow %s: %s: %s", e.opts.Set, result.Outcome, result.Detail)
+	}
+	var entryRoles []string
+	for _, role := range roles {
+		entryRoles = append(entryRoles, SetEntryRole(role))
+	}
+	byEntry, err := prepareLoanByRole(result.Loan, entryRoles)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]*engineLoan{}
+	for entry, l := range byEntry {
+		out[entries[entry]] = l
+	}
+	return out, nil
+}
+
 // loanDeliveries are the loan@1 deliveries and device handles a part's shape
 // takes, in the shape's order of preference; path takes none.
-func loanDeliveries(shape engine.PartShape) ([]loan.Delivery, []loan.DeviceHandle) {
-	var accepts []loan.Delivery
-	var devices []loan.DeviceHandle
+func loanDeliveries(shape engine.PartShape) ([]lend2.Delivery, []lend2.DeviceHandle) {
+	var accepts []lend2.Delivery
+	var devices []lend2.DeviceHandle
 	for _, kind := range shape.Loans {
 		switch kind {
 		case engine.LoanKindMapping:
-			accepts = append(accepts, loan.DeliveryMapping)
+			accepts = append(accepts, lend2.DeliveryMapping)
 		case engine.LoanKindDeviceVkNt:
-			devices = append(devices, loan.DeviceHandleVkNt)
+			devices = append(devices, lend2.DeviceHandleVkNt)
 		}
 	}
 	if len(devices) > 0 {
-		accepts = append(accepts, loan.DeliveryDevice)
+		accepts = append(accepts, lend2.DeliveryDevice)
 	}
-	if !slices.Contains(accepts, loan.DeliveryMapping) {
+	if !slices.Contains(accepts, lend2.DeliveryMapping) {
 		// A device part travels beside the mapping the engine reads first.
 		return nil, nil
 	}
@@ -643,20 +762,27 @@ func loanDeliveries(shape engine.PartShape) ([]loan.Delivery, []loan.DeviceHandl
 
 // borrowPart borrows model from residency for launch and prepares its
 // handles (KIT-MR5, STO-N3).
-func borrowPart(b loan.Borrowing, model, launch string, accepts []loan.Delivery, devices []loan.DeviceHandle) (*engineLoan, error) {
+func borrowPart(b lend2.Lending, model, launch string, accepts []lend2.Delivery, devices []lend2.DeviceHandle) (*engineLoan, error) {
 	for len(launch) > 128 {
 		_, size := utf8.DecodeLastRuneInString(launch)
 		launch = launch[:len(launch)-size]
 	}
-	result, err := b.Borrow(model, launch, accepts, devices, "")
+	result, err := b.Lend("", model, launch, accepts, devices, "")
 	if err != nil {
 		return nil, fmt.Errorf("borrow %s: %w", model, err)
 	}
-	if result.Outcome != loan.BorrowOutcomeLent || result.Loan == nil {
+	if result.Outcome == lend2.LendOutcomeNotPermitted || result.Outcome == lend2.LendOutcomeForbidden {
+		return nil, fmt.Errorf("borrow %s: %s: %s: %w", model, result.Outcome, result.Detail, errBorrowRefused)
+	}
+	if result.Outcome != lend2.LendOutcomeLent || result.Loan == nil {
 		return nil, fmt.Errorf("borrow %s: %s: %s", model, result.Outcome, result.Detail)
 	}
 	return prepareLoan(result.Loan, "")
 }
+
+// errBorrowRefused is residency refusing this provider the model. The
+// launch fails: the model's file is no way around that refusal.
+var errBorrowRefused = errors.New("model residency refused the loan")
 
 // LaunchAmount is the bytes one launch of p with parts leases (RES-L9): the
 // manifest's base, plus its weight_byte cost times the size of each part's

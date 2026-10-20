@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	loan "github.com/openabstractions/abstraction-storage/go/abstraction/storage/loan"
+	lend2 "github.com/openabstractions/abstraction-storage/go/abstraction/storage/lend2"
 	"io"
 	"log/slog"
 	"net/http"
@@ -55,7 +55,7 @@ type Engine struct {
 	// borrows its model and the engine receives oa-loan:<N>: no model path,
 	// no model file handle (storage CONTRACT.md STO-N4). A failed borrow
 	// launches on the model file, with one record.
-	Borrowing loan.Borrowing
+	Borrowing lend2.Lending
 	// Ready is the readiness stall budget; first genuine load phases reset it.
 	// Zero reads DefaultReady.
 	Ready time.Duration
@@ -141,6 +141,24 @@ func recordEngine(logger *slog.Logger, msg string, attrs ...slog.Attr) {
 
 // record writes one INFO record of this provider about this engine.
 func (e Engine) record(msg string, attrs ...slog.Attr) { recordEngine(e.logger, msg, attrs...) }
+
+// recordLoanFallback writes one line when a launch reads its model file
+// instead of a loan: "model loan refused" with the lender's error, or "no
+// model loan" with the reason a loan was not asked for (no residency, an
+// engine build that reads files, no manifest id, a vision projector).
+// A refusal also goes to report.
+func (e Engine) recordLoanFallback(alias string, err error) {
+	switch {
+	case err == nil:
+	case errors.Is(err, errNoLoan):
+		e.record("no model loan; the engine reads the model file", slog.String("model", alias), slog.String("reason", err.Error()))
+	default:
+		e.record("model loan refused; the engine reads the model file", slog.String("model", alias), slog.String("error", err.Error()))
+		if e.report != nil {
+			e.report(fmt.Errorf("%w; the engine reads the model file", err))
+		}
+	}
+}
 
 // socketParent is the folder launch directories are made in: Sockets, or
 // the provider kit's per-user socket root.
@@ -404,12 +422,7 @@ func (e Engine) start(modelPath, manifest, alias string, grant leaseGrant) (*Pro
 	// An engine OA builds borrows its model from residency and receives
 	// oa-loan:<N> (STO-N4); a refused borrow reads the model file.
 	lent, borrowErr := e.borrow(manifest, alias, grant.lease)
-	if borrowErr != nil && !errors.Is(borrowErr, errNoLoan) {
-		e.record("model loan refused; the engine reads the model file", slog.String("model", alias), slog.String("error", borrowErr.Error()))
-		if e.report != nil {
-			e.report(fmt.Errorf("%w; the engine reads the model file", borrowErr))
-		}
-	}
+	e.recordLoanFallback(alias, borrowErr)
 	dropLoan := func() {
 		if lent != nil {
 			lent.close()
@@ -522,6 +535,7 @@ func (e Engine) start(modelPath, manifest, alias string, grant leaseGrant) (*Pro
 	args = append(args, enginePlacement(grant.resource, grant.size, extra)...)
 	args = append(args, extra...)
 	args = append(args, e.cacheRecipe().arguments()...)
+	args = append(args, e.cacheRecipe().prefillArguments(e.Pin)...)
 	prompts := e.promptsFor(args, endpoint.Dir)
 	if prompts != nil {
 		args = append(args, "--slot-save-path", prompts.staging)

@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	identity "github.com/openabstractions/abstraction-identity"
 	"github.com/openabstractions/abstraction-identity/listen"
 	"github.com/openabstractions/abstraction-provider-kit/go/abstraction/provider/engine"
+	"github.com/openabstractions/abstraction-provider-kit/go/enginelaunch"
 	"github.com/openabstractions/abstraction-provider-kit/go/residency"
 	"github.com/openabstractions/abstraction-resource/go/instrument"
 	resourceservice "github.com/openabstractions/abstraction-resource/go/service"
@@ -38,7 +40,8 @@ import (
 	"github.com/openabstractions/abstraction-storage-over-local-stores/go/snapshot"
 	"github.com/openabstractions/abstraction-storage-over-local-stores/go/source"
 	storage "github.com/openabstractions/abstraction-storage/go"
-	loan "github.com/openabstractions/abstraction-storage/go/abstraction/storage/loan"
+	lend2 "github.com/openabstractions/abstraction-storage/go/abstraction/storage/lend2"
+	"golang.org/x/sys/windows"
 )
 
 // pipeNames numbers this process's pipe names. A wall-clock reading repeats
@@ -47,7 +50,7 @@ var pipeNames atomic.Uint64
 
 // TestLiveLoanChat is the model-loan acceptance of architect rulings
 // 2026-11-23, A, 0.9.0 row, on the production path: residencyd serves
-// loan@1 from an isolated home's Hugging Face cache; this provider borrows
+// lend@2 from an isolated home's Hugging Face cache; this provider borrows
 // the model by its storage manifest id and launches OA's llama-server build
 // (adopters/llamacpp) with oa-loan:<N> through supervision's handle list.
 // The build's pin is read from its engine package's oa-engine.json.
@@ -149,11 +152,36 @@ func TestLiveLoanChat(t *testing.T) {
 	if device {
 		args = append(args, "--hold", "card:0", "--resource-endpoint", serveTestResources(t))
 	}
+	// residencyd decides through the Rights client of the runtime that
+	// started it (providerhost.RuntimeServer): this test starts it as the
+	// runtime does, with a runtime leaf and the launcher handle that proves
+	// its parent.
+	leafDir, err := enginelaunch.NewSocketDir(filepath.Join(filepath.Dir(sockets), fmt.Sprintf("r%d", os.Getpid())))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer leafDir.Remove()
+	leaf, err := enginelaunch.NewInheritedEndpoint(leafDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer leaf.Close()
+	for _, h := range leaf.Inherit() {
+		if err := windows.SetHandleInformation(windows.Handle(h), windows.HANDLE_FLAG_INHERIT, windows.HANDLE_FLAG_INHERIT); err != nil {
+			t.Fatal(err)
+		}
+	}
 	lender := exec.Command(residencyd, args...)
-	lender.Env = append([]string{"SystemRoot=" + os.Getenv("SystemRoot"), "USERPROFILE=" + home, "TEMP=" + t.TempDir()},
+	lender.Env = append(append([]string{"SystemRoot=" + os.Getenv("SystemRoot"), "USERPROFILE=" + home, "TEMP=" + t.TempDir(),
+		identity.RuntimeLeafVariable + "=" + leaf.Argument()}, leaf.Environment()...),
 		serveTestBorrowRights(t, self, residencyd, manifest)...)
+	lender.SysProcAttr = &syscall.SysProcAttr{AdditionalInheritedHandles: syscallHandles(leaf.Inherit())}
 	lender.Stdout, lender.Stderr = &lenderLog, &lenderLog
-	if err := lender.Start(); err != nil {
+	err = lender.Start()
+	if handed := leaf.Handed(); handed != nil {
+		t.Fatal(handed)
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() {
@@ -166,7 +194,7 @@ func TestLiveLoanChat(t *testing.T) {
 			os.WriteFile(filepath.Join(out, "residencyd.log"), lenderLog.Bytes(), 0o644)
 		}
 	}()
-	client := loan.NewBorrowingClient(listen.FrameClient{Endpoint: endpoint}.WithDefaults(time.Minute, residency.MaxFrameBytes))
+	client := lend2.NewLendingClient(listen.FrameClient{Endpoint: endpoint}.WithDefaults(time.Minute, residency.MaxFrameBytes))
 	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(100 * time.Millisecond) {
 		if _, err := client.Loans("", 1); err == nil {
 			break
@@ -191,7 +219,7 @@ func TestLiveLoanChat(t *testing.T) {
 		h, err := newTestHost(Options{
 			Models: []Model{{Name: name, Store: store, Object: manifest}},
 			Engine: Engine{Program: program, Pin: pin, Record: EngineRecord(state, pin),
-				Arguments: append([]string{"--ctx-size", "4096", "--parallel", "1", "--no-mmap"}, verbosity...),
+				Arguments: append([]string{"--ctx-size", "4096", "--parallel", "1", "--load-mode", "none"}, verbosity...),
 				Sockets:   sockets, MemoryLimit: 8 << 30, Ready: 3 * time.Minute, tap: log, Borrowing: lent},
 			Source: fakeSource{objects: map[string]Object{store + "/" + manifest: {Store: store, ID: manifest, Path: linked,
 				File: filepath.Base(linked), Family: "qwen2", Size: info.Size()}}},
@@ -234,21 +262,21 @@ func TestLiveLoanChat(t *testing.T) {
 	committed2 := adapterCommitted(t)
 
 	page, err := client.Loans("", 64)
-	if err != nil || page.Outcome != loan.LoansOutcomePage || len(page.Loans) != 2 {
+	if err != nil || page.Outcome != lend2.LoansOutcomePage || len(page.Loans) != 2 {
 		t.Fatalf("Loans = %+v, %v; want the two engines' loans", page, err)
 	}
-	residence, deviceParts := loan.ResidenceMemory, 0
+	residence, deviceParts := lend2.ResidenceMemory, 0
 	if device {
-		residence = loan.ResidenceDevice
+		residence = lend2.ResidenceDevice
 	}
 	for _, l := range page.Loans {
-		if l.Model != manifest || l.Residence != residence {
-			t.Fatalf("a loan in force names %s in %s, want %s", l.Model, l.Residence, residence)
+		if l.Object != manifest || l.Residence != residence {
+			t.Fatalf("a loan in force names %s in %s, want %s", l.Object, l.Residence, residence)
 		}
 		for _, p := range l.Parts {
-			if p.Delivery == loan.DeliveryDevice {
+			if p.Delivery == lend2.DeliveryDevice {
 				deviceParts++
-				if p.Writable || p.Device == nil || *p.Device != loan.DeviceHandleVkNt {
+				if p.Writable || p.Device == nil || *p.Device != lend2.DeviceHandleVkNt {
 					t.Fatalf("a device part %+v is writable or no vk_nt handle", p)
 				}
 			}
@@ -278,7 +306,7 @@ func TestLiveLoanChat(t *testing.T) {
 		// device parts, so it allocated no device copy of the weights.
 		var lentBytes int64
 		for _, p := range page.Loans[0].Parts {
-			if p.Delivery == loan.DeliveryDevice {
+			if p.Delivery == lend2.DeliveryDevice {
 				lentBytes += p.Length
 			}
 		}
@@ -637,4 +665,12 @@ func vulkanWeightsMiB(log string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+func syscallHandles(handles []uintptr) []syscall.Handle {
+	out := make([]syscall.Handle, len(handles))
+	for i, h := range handles {
+		out[i] = syscall.Handle(h)
+	}
+	return out
 }

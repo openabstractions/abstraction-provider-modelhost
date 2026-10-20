@@ -58,7 +58,7 @@ func TestLiveEmbedBGE(t *testing.T) {
 	h, err := newTestHost(Options{
 		Models: []Model{{Name: name, Store: "live", Object: "bge"}},
 		Engine: Engine{Program: program, Pin: pin, Record: EngineRecord(state, pin),
-			Arguments:  []string{"--ctx-size", "8192", "--n-gpu-layers", "0", "--parallel", "1", "--ubatch-size", "256", "--no-mmap"},
+			Arguments:  []string{"--ctx-size", "8192", "--n-gpu-layers", "0", "--parallel", "1", "--ubatch-size", "256", "--load-mode", "none"},
 			Embeddings: true, Sockets: sockets, MemoryLimit: 4 << 30, Ready: 3 * time.Minute, tap: log},
 		Source: fakeSource{objects: map[string]Object{"live/bge": {Store: "live", ID: "bge", Path: model,
 			File: filepath.Base(model), Family: "bge-m3", Size: info.Size()}}},

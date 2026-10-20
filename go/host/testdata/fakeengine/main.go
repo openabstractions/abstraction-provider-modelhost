@@ -70,11 +70,11 @@ func main() {
 	// and a person may give instead.
 	flag.String("n-gpu-layers", "", "")
 	flag.String("load-mode", "", "")
-	flag.Bool("no-mmap", false, "")
-	flag.Bool("mmap", false, "")
+	flag.String("lazy-mode", "", "")
 	// Provider cache bounds are accepted without allocating model state.
 	flag.Int("cache-ram", 0, "")
 	flag.Int("ctx-checkpoints", 0, "")
+	flag.Int("prefill-share", 0, "")
 	flag.Int("cache-reuse", 0, "")
 	flag.String("slot-prompt-similarity", "", "")
 	flag.Int("parallel", 0, "")

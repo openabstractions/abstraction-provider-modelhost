@@ -17,7 +17,7 @@ import (
 // lease's resource and the file size.
 func TestEnginePlacementFollowsTheLease(t *testing.T) {
 	const size = 22_853_663_008
-	unmapped := []string{"--no-mmap"}
+	unmapped := []string{"--load-mode", "none"}
 	cases := map[string]struct {
 		resource         string
 		size             int64
@@ -30,10 +30,9 @@ func TestEnginePlacementFollowsTheLease(t *testing.T) {
 		"other resource":               {"awake", size, nil, nil},
 		"person sets layers":           {"card:0", size, []string{"--n-gpu-layers", "20"}, unmapped},
 		"person sets layers on memory": {"memory", size, []string{"--n-gpu-layers", "8"}, nil},
-		"person maps the file":         {"card:0", size, []string{"--mmap"}, nil},
+		"person maps the file":         {"card:0", size, []string{"--load-mode", "mmap"}, nil},
 		"person sets the load mode":    {"card:0", size, []string{"--load-mode", "dio"}, nil},
-		"person locks the file":        {"card:0", size, []string{"--mlock"}, nil},
-		"person gives no-mmap":         {"card:0", size, []string{"--no-mmap"}, nil},
+		"person locks the file":        {"card:0", size, []string{"--load-mode", "mlock"}, nil},
 		"person maps on memory":        {"memory", size, []string{"--load-mode", "mmap"}, []string{"--n-gpu-layers", "0"}},
 		"unrelated person arguments":   {"card:0", size, []string{"--ctx-size", "32768", "--flash-attn", "on"}, unmapped},
 	}
@@ -65,12 +64,12 @@ func TestEnginePlacementReadsCanonicalSpellings(t *testing.T) {
 // The reviewed list admits the load options a person needs to replace the
 // default, and only their reviewed values.
 func TestEngineArgumentsAdmitTheLoadOptions(t *testing.T) {
-	for _, args := range [][]string{{"--mmap"}, {"--load-mode", "none"}, {"--load-mode=mmap+mlock"}, {"--load-mode", "dio"}} {
+	for _, args := range [][]string{{"--lazy-mode", "off"}, {"--load-mode", "none"}, {"--load-mode=mmap+mlock"}, {"--load-mode", "dio"}} {
 		if _, err := EngineArguments(args); err != nil {
 			t.Errorf("%q refused: %v", args, err)
 		}
 	}
-	for _, args := range [][]string{{"--load-mode", `C:\x`}, {"--load-mode"}, {"--mmap=1"}} {
+	for _, args := range [][]string{{"--load-mode", `C:\x`}, {"--load-mode"}, {"--mmap"}, {"--no-mmap"}, {"--mlock"}, {"--lazy-mode", "sometimes"}} {
 		if got, err := EngineArguments(args); err == nil {
 			t.Errorf("%q passed as %q", args, got)
 		}
@@ -87,7 +86,7 @@ func TestTheEngineStartsWithTheLeasePlacement(t *testing.T) {
 		want       map[string]string
 		absent     []string
 	}{
-		"default":  {nil, map[string]string{"--no-mmap": ""}, []string{"--n-gpu-layers"}},
+		"default":  {nil, map[string]string{"--load-mode": "none"}, []string{"--n-gpu-layers"}},
 		"override": {[]string{"-ngl", "8", "--load-mode", "mmap"}, map[string]string{"--n-gpu-layers": "8", "--load-mode": "mmap"}, []string{"--no-mmap"}},
 	}
 	for name, c := range cases {

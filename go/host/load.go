@@ -262,3 +262,9 @@ func (h *Host) ensureShared(ctx context.Context, name string, speculative bool) 
 		}
 	}
 }
+
+// Resources names the resource-table entry the host's residency lease holds,
+// such as card:0.
+func (h *Host) Resources() []string {
+	return []string{h.options.Resource}
+}

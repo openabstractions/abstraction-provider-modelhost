@@ -210,11 +210,11 @@ func TestTheEngineRunsInItsProvenFolder(t *testing.T) {
 	}
 }
 
-// The pin is OA's b10825 Windows Vulkan build, and it is the only pin: no
+// The pin is OA's b13171 Windows Vulkan build, and it is the only pin: no
 // other platform launches an engine.
-func TestThePinnedReleaseIsTheReviewedB10825(t *testing.T) {
+func TestThePinnedReleaseIsTheReviewedB13122(t *testing.T) {
 	pin, ok := PinnedEngine("windows", "amd64")
-	if !ok || pin.Release != "b10825-oa.1" {
+	if !ok || pin.Release != "b13171-oa.1" {
 		t.Fatalf("windows/amd64 pin = %+v, %v", pin.Release, ok)
 	}
 	for _, platform := range [][2]string{{"linux", "amd64"}, {"darwin", "arm64"}, {"windows", "arm64"}} {
@@ -225,13 +225,12 @@ func TestThePinnedReleaseIsTheReviewedB10825(t *testing.T) {
 	if err := pin.valid(); err != nil {
 		t.Fatal(err)
 	}
-	// The archive is OA's build ZIP (adopters/llamacpp/build_native.py
-	// bundle): the programs and libraries native-inputs.json names and
-	// llama.cpp's licence text, and nothing else.
-	if pin.Archive != "llama-b10825-oa.1-build-win-vulkan-x64.zip" || pin.ArchiveURL != "" || pin.ArchiveSize <= 0 {
+	// The archive is OA's build ZIP: the programs, libraries and licence text
+	// its build recipe names (testdata/pinned-build.json), and nothing else.
+	if pin.Archive != "llama-b13171-oa.1-build-win-vulkan-x64.zip" || pin.ArchiveURL != "" || pin.ArchiveSize <= 0 {
 		t.Fatalf("archive pin %s %q %d", pin.Archive, pin.ArchiveURL, pin.ArchiveSize)
 	}
-	raw, err := os.ReadFile(privateInput(t, "..", "..", "..", "..", "adopters", "llamacpp", "native-inputs.json"))
+	raw, err := os.ReadFile(filepath.Join("testdata", "pinned-build.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

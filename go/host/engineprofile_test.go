@@ -21,15 +21,40 @@ func profileCatalog(use modelwire.CatalogUse) modelwire.FitResult {
 	return modelservice.FitCatalog(context.Background(), use, modelservice.CatalogSources{Pool: func(context.Context) (int64, error) { return 0, nil }, Served: func(context.Context, string) ([]modelservice.ServedFamily, error) { return nil, nil }})
 }
 
+// profileEntry is the catalogue's Qwen3.6 35B entry for use. The adapter
+// fixtures below encode its size and profile numbers; Qwen4 35B ranks first
+// and has its own defaults test.
+func profileEntry(t testing.TB, use modelwire.CatalogUse) modelwire.FitEntry {
+	t.Helper()
+	return familyEntry(t, use, contextFamily)
+}
+
+func familyEntry(t testing.TB, use modelwire.CatalogUse, family string) modelwire.FitEntry {
+	t.Helper()
+	for _, e := range profileCatalog(use).Entries {
+		if e.Family == family {
+			return e
+		}
+	}
+	t.Fatalf("no %s entry for %v", family, use)
+	return modelwire.FitEntry{}
+}
+
 // The production profile keeps the model's trained context in non-unified
 // resident slots; with the machine's memory unknown that is one slot. Transport, placement and MTP stay under the existing launch owner.
 func TestEngineProfileProductionArgumentsGolden(t *testing.T) {
-	testEngineProfileArgumentsGolden(t, true)
+	testEngineProfileArgumentsGolden(t, contextFamily, true)
+}
+
+// Qwen4 35B, the default, starts like Qwen3.6 with its per-layer table read
+// on demand.
+func TestEngineProfileQwen4ArgumentsGolden(t *testing.T) {
+	testEngineProfileArgumentsGolden(t, "qwen4-35b-a3b", true)
 }
 
 // A profile without resident slots keeps the engine's automatic slots.
 func TestEngineProfileAutomaticSlotsArgumentsGolden(t *testing.T) {
-	testEngineProfileArgumentsGolden(t, false)
+	testEngineProfileArgumentsGolden(t, contextFamily, false)
 }
 
 func TestEngineProfileProductionKeepsTwoResidentSlots(t *testing.T) {
@@ -43,7 +68,7 @@ func TestEngineProfileProductionKeepsTwoResidentSlots(t *testing.T) {
 // The adapter maps the model owner's plan onto llama.cpp flags from profile
 // data: divided slots multiply --ctx-size by --parallel.
 func TestEngineProfileAdapterFollowsContextPlan(t *testing.T) {
-	entry := profileCatalog(modelwire.CatalogUseCode).Entries[0]
+	entry := profileEntry(t, modelwire.CatalogUseCode)
 	model := Model{Store: "fixture", Object: "weights"}
 	object := Object{Locator: "weights.gguf", Size: entry.DownloadBytes}
 	proof := content.Object{Locator: object.Locator, Size: object.Size, Modified: "current", Digest: entry.Digest, Evidence: content.EvidenceHashed}
@@ -114,12 +139,12 @@ func disableResidentFixture(t *testing.T) {
 	t.Cleanup(func() { engineProfiles[family] = original })
 }
 
-func testEngineProfileArgumentsGolden(t *testing.T, resident bool) {
+func testEngineProfileArgumentsGolden(t *testing.T, family string, resident bool) {
 	requireEnginePeer(t)
 	if !resident {
 		disableResidentFixture(t)
 	}
-	entry := profileCatalog(modelwire.CatalogUseCode).Entries[0]
+	entry := familyEntry(t, modelwire.CatalogUseCode, family)
 	argsFile := filepath.Join(t.TempDir(), "arguments")
 	h := composed(t, newFakeLeases(), func(o *Options) {
 		o.Engine.cache = nil
@@ -146,7 +171,7 @@ func testEngineProfileArgumentsGolden(t *testing.T, resident bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"--model", object.Path, "--host", endpoint.Path, "--no-webui", "--alias", "tiny:1b", "--no-mmap", "--ctx-size", "32768"}
+	want := []string{"--model", object.Path, "--host", endpoint.Path, "--no-webui", "--alias", "tiny:1b", "--load-mode", "none", "--ctx-size", "32768"}
 	checkpoints := "16"
 	if resident {
 		// Unknown memory: the trained context in one resident slot.
@@ -154,7 +179,11 @@ func testEngineProfileArgumentsGolden(t *testing.T, resident bool) {
 		want = append(want, "--parallel", "1")
 		checkpoints = "7"
 	}
-	want = append(want, "--spec-type", "draft-mtp", "--spec-draft-n-max", "3", "--cache-ram", "1536", "--ctx-checkpoints", checkpoints)
+	want = append(want, "--spec-type", "draft-mtp", "--spec-draft-n-max", "3")
+	if family == "qwen4-35b-a3b" {
+		want = append(want, "--lazy-mode", "on")
+	}
+	want = append(want, "--cache-ram", "1536", "--ctx-checkpoints", checkpoints)
 	if resident {
 		want = append(want, "--slot-prompt-similarity", "0")
 	}
@@ -172,7 +201,7 @@ func testEngineProfileArgumentsGolden(t *testing.T, resident bool) {
 }
 
 func TestEngineProfileSelectionAndForecast(t *testing.T) {
-	entry := profileCatalog(modelwire.CatalogUseCode).Entries[0]
+	entry := profileEntry(t, modelwire.CatalogUseCode)
 	model := Model{Store: "fixture", Object: "weights"}
 	object := Object{Locator: "weights.gguf", Size: entry.DownloadBytes}
 	proof := content.Object{Locator: object.Locator, Size: object.Size, Modified: "current", Digest: entry.Digest, Evidence: content.EvidenceHashed}
@@ -339,5 +368,48 @@ func TestEngineProfileComponentAmountAndFailure(t *testing.T) {
 	}
 	if n, _, _ := leases.counts(); n != 0 {
 		t.Fatalf("component acquired %d leases", n)
+	}
+}
+
+// A launch of two resident slots reads a long prompt in shares beside the
+// other slot's decoding when its build states prefill_share; a build that
+// states none gets no --prefill-share.
+func TestEngineProfileTwoSlotsCarryPrefillShare(t *testing.T) {
+	requireEnginePeer(t)
+	entry := familyEntry(t, modelwire.CatalogUseCode, contextFamily)
+	share := engineProfiles[contextFamily].PrefillShareTokens
+	if share <= 0 {
+		t.Fatalf("profile %s states no prefill share", contextFamily)
+	}
+	for _, stated := range []bool{true, false} {
+		t.Run(fmt.Sprint("stated=", stated), func(t *testing.T) {
+			argsFile := filepath.Join(t.TempDir(), "arguments")
+			h := composed(t, newFakeLeases(), func(o *Options) {
+				o.Engine.cache = nil
+				o.Engine.Pin.PrefillShare = stated
+				o.Engine.fixture = []string{"--fake-args-file", argsFile}
+				o.Capacity = func(context.Context) int64 { return 128 << 30 }
+				original := o.Source.(fakeSource)
+				object := original.objects["fake/tiny"]
+				object.Size = entry.DownloadBytes
+				original.objects["fake/tiny"] = object
+				o.Source = defaultProofSource{Source: original, current: true, proof: content.Object{Locator: object.Locator, Size: object.Size, Modified: "current", Digest: entry.Digest, Evidence: content.EvidenceHashed}}
+			})
+			if _, err := h.Ensure(context.Background(), "tiny:1b"); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(argsFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			args := " " + strings.Join(strings.Split(string(raw), "\n")[1:], " ") + " "
+			if !strings.Contains(args, " --parallel 2 ") {
+				t.Fatalf("launch is not two resident slots: %s", args)
+			}
+			want := fmt.Sprintf(" --prefill-share %d ", share)
+			if strings.Contains(args, want) != stated || !stated && strings.Contains(args, "--prefill-share") {
+				t.Fatalf("stated=%v: arguments %s", stated, args)
+			}
+		})
 	}
 }

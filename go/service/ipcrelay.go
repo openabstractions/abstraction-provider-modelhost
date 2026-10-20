@@ -46,7 +46,8 @@ const speechContract = "abstraction.inference/speech@1"
 // content-reader@1, the read the runtime makes of a native speech delivery
 // (INF-S7). Each image@1 result and completed video@1 clip is copied from
 // the engine's content-reader@1 into that store before the runtime sees its
-// delivery.
+// delivery. An oa-engine package's chat@3 is served here, on the engine's
+// chat-engine@1 (host.ChatService).
 type IPCRelay struct {
 	Package  *host.IPCPackage
 	Launcher *host.IPCEngine
@@ -63,6 +64,10 @@ type IPCRelay struct {
 
 	listener listen.Listener
 	started  sync.Mutex
+	// last is the launch a relay without a Holder started; a call after it
+	// ends joins its cleanup before the next launch, as the holder's unload
+	// does.
+	last     holder.Owned
 	direct   bool
 	inFlight atomic.Int64
 	speech   speechCapture
@@ -87,7 +92,13 @@ func ListenIPCRelay(r *IPCRelay) error {
 
 // InFlight is the number of relayed calls running now; the holder's yield
 // waits for it to reach zero (RES-L3).
-func (r *IPCRelay) InFlight(string) int { return int(r.inFlight.Load()) }
+func (r *IPCRelay) InFlight(string) int {
+	n := int(r.inFlight.Load())
+	if chat, ok := r.Launcher.Chat(); ok {
+		n += chat.Running()
+	}
+	return n
+}
 
 // Serve accepts calls until ctx ends.
 func (r *IPCRelay) Serve(ctx context.Context) error {
@@ -169,7 +180,7 @@ func (r *IPCRelay) serveCall(parent context.Context, conn listen.Conn) error {
 		return fmt.Errorf("modelhost: relay caller %s is not a designated runtime", program)
 	case service == "abstraction.facade/endpoint@1" || service == "abstraction.facade/endpoint@2":
 		reply, err = wire.DescribeEndpoint(call.Frame, r.Package.Name(), r.Package.Pin.Release, r.described()...)
-	case slices.Contains(r.Package.Manifest.Serves, service):
+	case slices.Contains(r.Package.Contracts(), service):
 		reply, err = r.relay(ctx, service, call.Frame)
 	default:
 		reply, err = wire.ServeEndpoint(call.Frame, r.Package.Name(), r.Package.Pin.Release)
@@ -185,8 +196,8 @@ func (r *IPCRelay) serveCall(parent context.Context, conn listen.Conn) error {
 
 // described is each served contract as ready: a call starts the engine.
 func (r *IPCRelay) described() []wire.DescribedService {
-	out := make([]wire.DescribedService, 0, len(r.Package.Manifest.Serves))
-	for _, contract := range r.Package.Manifest.Serves {
+	out := make([]wire.DescribedService, 0, len(r.Package.Contracts()))
+	for _, contract := range r.Package.Contracts() {
 		out = append(out, readyService(contract))
 	}
 	return out
@@ -204,6 +215,15 @@ func (r *IPCRelay) relay(ctx context.Context, service string, frame []byte) ([]b
 	client, err := r.ensure(ctx)
 	if err != nil {
 		return serviceRefusal(frame, host.WordOf(err))
+	}
+	if r.Package.OnChannel() {
+		// chat@3 is the one app contract an oa-engine package reaches
+		// (IPCPackage.Contracts).
+		chat, ok := r.Launcher.Chat()
+		if !ok {
+			return serviceRefusal(frame, "engine:unavailable")
+		}
+		return (&wire.ChatV3Dispatcher{Handler: chat}).ExchangeFrame(frame)
 	}
 	if service == speechContract {
 		dispatcher := &wire.SpeechDispatcher{Handler: &speechRelay{ctx: ctx, client: client, launch: r.Launcher.Process(),
@@ -248,7 +268,17 @@ func (r *IPCRelay) ensure(ctx context.Context) (listen.FrameClient, error) {
 	} else {
 		r.started.Lock()
 		if _, ok := r.Launcher.Client(); !ok {
+			if r.last != nil {
+				if !r.last.Stop() {
+					r.started.Unlock()
+					return listen.FrameClient{}, errors.New("engine:unavailable")
+				}
+				r.last = nil
+			}
 			owned, err := r.Launcher.Start(ctx)
+			if owned != nil {
+				r.last = owned
+			}
 			if err == nil {
 				if err = owned.Ready(ctx); err != nil {
 					owned.Stop()
@@ -264,6 +294,9 @@ func (r *IPCRelay) ensure(ctx context.Context) (listen.FrameClient, error) {
 			}
 		}
 		r.started.Unlock()
+	}
+	if r.Package.OnChannel() {
+		return listen.FrameClient{}, nil
 	}
 	client, ok := r.Launcher.Client()
 	if !ok {

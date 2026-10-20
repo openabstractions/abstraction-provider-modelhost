@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"slices"
 	"strings"
 	"testing"
@@ -11,29 +12,29 @@ import (
 	res "github.com/openabstractions/abstraction-resource/go/client"
 	"github.com/openabstractions/abstraction-resource/go/holder"
 	router "github.com/openabstractions/abstraction-router/go"
-	loan "github.com/openabstractions/abstraction-storage/go/abstraction/storage/loan"
+	lend2 "github.com/openabstractions/abstraction-storage/go/abstraction/storage/lend2"
 )
 
 // fakeBorrowing answers each Borrow with result and err and records the
 // calls.
 type fakeBorrowing struct {
-	result  loan.BorrowResult
+	result  lend2.LendResult
 	err     error
 	calls   []string
-	accepts []loan.Delivery
-	devices []loan.DeviceHandle
+	accepts []lend2.Delivery
+	devices []lend2.DeviceHandle
 	leases  []string
 }
 
-func (f *fakeBorrowing) Return(string) (loan.ReturnResult, error) {
-	return loan.ReturnResult{Outcome: loan.ReturnOutcomeUnknown}, nil
+func (f *fakeBorrowing) Return(string) (lend2.ReturnResult, error) {
+	return lend2.ReturnResult{Outcome: lend2.ReturnOutcomeUnknown}, nil
 }
 
-func (f *fakeBorrowing) Loans(string, int64) (loan.LoanPage, error) {
-	return loan.LoanPage{Outcome: loan.LoansOutcomePage, Loans: []loan.Loan{}, Complete: true}, nil
+func (f *fakeBorrowing) Loans(string, int64) (lend2.LoanPage, error) {
+	return lend2.LoanPage{Outcome: lend2.LoansOutcomePage, Loans: []lend2.Loan{}, Complete: true}, nil
 }
 
-func (f *fakeBorrowing) Borrow(model, launch string, accepts []loan.Delivery, devices []loan.DeviceHandle, resourceLease string) (loan.BorrowResult, error) {
+func (f *fakeBorrowing) Lend(store, model, launch string, accepts []lend2.Delivery, devices []lend2.DeviceHandle, resourceLease string) (lend2.LendResult, error) {
 	f.calls = append(f.calls, model+" "+launch)
 	f.accepts, f.devices = accepts, devices
 	f.leases = append(f.leases, resourceLease)
@@ -67,7 +68,7 @@ func TestALaunchBorrowsOnlyForAnEngineThatTakesLoans(t *testing.T) {
 // A refused or failed borrow is an error naming the outcome, which the
 // launch records before reading the model file (fail open).
 func TestARefusedBorrowNamesItsOutcome(t *testing.T) {
-	refused := &fakeBorrowing{result: loan.BorrowResult{Outcome: loan.BorrowOutcomeUnavailable, Detail: "loan limit: 8 loans of this model in force"}}
+	refused := &fakeBorrowing{result: lend2.LendResult{Outcome: lend2.LendOutcomeUnavailable, Detail: "loan limit: 8 loans of this model in force"}}
 	e := Engine{Pin: EnginePin{Loans: true}, Borrowing: refused}
 	_, err := e.borrow(loanModel, "chat", "")
 	if err == nil || errors.Is(err, errNoLoan) || !strings.Contains(err.Error(), "unavailable: loan limit") {
@@ -91,13 +92,13 @@ func TestARefusedBorrowNamesItsOutcome(t *testing.T) {
 // (STO-N8), which model residency joins to the model's lease groups
 // (KIT-MR14).
 func TestABorrowAcceptsDevicePartsAndNamesTheEnginesLease(t *testing.T) {
-	fake := &fakeBorrowing{result: loan.BorrowResult{Outcome: loan.BorrowOutcomeUnavailable}}
+	fake := &fakeBorrowing{result: lend2.LendResult{Outcome: lend2.LendOutcomeUnavailable}}
 	e := Engine{Pin: EnginePin{Loans: true}, Borrowing: fake}
 	if _, err := e.borrow(loanModel, "chat", "lease-7"); err == nil {
 		t.Fatal("a refused borrow prepared a loan")
 	}
-	if !slices.Equal(fake.accepts, []loan.Delivery{loan.DeliveryMapping, loan.DeliveryDevice}) ||
-		!slices.Equal(fake.devices, []loan.DeviceHandle{loan.DeviceHandleVkNt}) || !slices.Equal(fake.leases, []string{"lease-7"}) {
+	if !slices.Equal(fake.accepts, []lend2.Delivery{lend2.DeliveryMapping, lend2.DeliveryDevice}) ||
+		!slices.Equal(fake.devices, []lend2.DeviceHandle{lend2.DeviceHandleVkNt}) || !slices.Equal(fake.leases, []string{"lease-7"}) {
 		t.Fatalf("Borrow accepts %v with devices %v and leases %v", fake.accepts, fake.devices, fake.leases)
 	}
 }
@@ -207,5 +208,21 @@ func TestALoadedModelSaysWhetherOAOrTheEngineLoadedIt(t *testing.T) {
 	got := router.ParseResidentModelCapabilities(facts)
 	if len(got) != 2 || got[0].LoadedBy != router.LoadedByOA || got[1].LoadedBy != router.LoadedByEngine || got[1].LoadReason != "this engine build reads model files" {
 		t.Fatalf("the router read %+v from %v", got, facts)
+	}
+}
+
+// A launch that reads its model file writes one line saying why: the
+// reason no loan was asked for, or the lender's refusal.
+func TestALoanFallbackWritesOneLineWithItsReason(t *testing.T) {
+	var out strings.Builder
+	e := Engine{logger: slog.New(slog.NewTextHandler(&out, nil))}
+	e.recordLoanFallback("chat", noLoan("this engine build reads model files"))
+	e.recordLoanFallback("chat", errors.New("modelhost: borrow m: refused: rule"))
+	e.recordLoanFallback("chat", nil)
+	got := out.String()
+	if strings.Count(got, "\n") != 2 ||
+		!strings.Contains(got, `msg="no model loan; the engine reads the model file" model=chat reason="this engine build reads model files"`) ||
+		!strings.Contains(got, `msg="model loan refused; the engine reads the model file" model=chat error="modelhost: borrow m: refused: rule"`) {
+		t.Fatalf("log:\n%s", got)
 	}
 }

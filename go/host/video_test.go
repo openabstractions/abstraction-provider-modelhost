@@ -105,9 +105,9 @@ func (s fileSource) Root(string) string { return "" }
 // model and encoder lie in root/downloads, a folder a person downloaded
 // them to; the decoder lies in another application's store, which an
 // inventory source binds. searches finds each where it lies.
-func testModelSet(t *testing.T, root string) (set VideoModelSet, searches []ModelSearch) {
+func testModelSet(t *testing.T, root string) (set ModelSet, searches []ModelSearch) {
 	t.Helper()
-	set = VideoModelSet{Name: testVideoModel, Review: videoReview, Preset: FastWanPreset,
+	set = ModelSet{Name: testVideoModel, Modality: "video", Review: videoReview, Preset: FastWanPreset,
 		Sizes: FastWan22TI2V5B.Sizes, MaxFrames: 121, MaxFPS: 30, FirstFrame: FirstFrameOptional}
 	downloads := filepath.Join(root, "downloads")
 	other := fileSource{}
@@ -972,14 +972,14 @@ func TestPlaceVideoModelsBindsInPlace(t *testing.T) {
 		t.Fatalf("arguments %q, %v", args, err)
 	}
 
-	for i, bad := range []func(*VideoModelSet){
-		func(s *VideoModelSet) { s.Files[0].SHA256 = strings.Repeat("0", 64) },
-		func(s *VideoModelSet) { s.Files[1].Size++ },
-		func(s *VideoModelSet) { s.Files[2].GitBlobSHA1 = strings.Repeat("0", 40) },
-		func(s *VideoModelSet) { s.Files[0].Name = "missing.gguf" },
-		func(s *VideoModelSet) { s.Files[2].Locators = []string{"../escape.safetensors"} },
-		func(s *VideoModelSet) { s.Files[2].SHA256 = "" },
-		func(s *VideoModelSet) { s.UsePolicy = UsePolicy{Name: "a policy"} },
+	for i, bad := range []func(*ModelSet){
+		func(s *ModelSet) { s.Files[0].SHA256 = strings.Repeat("0", 64) },
+		func(s *ModelSet) { s.Files[1].Size++ },
+		func(s *ModelSet) { s.Files[2].GitBlobSHA1 = strings.Repeat("0", 40) },
+		func(s *ModelSet) { s.Files[0].Name = "missing.gguf" },
+		func(s *ModelSet) { s.Files[2].Locators = []string{"../escape.safetensors"} },
+		func(s *ModelSet) { s.Files[2].SHA256 = "" },
+		func(s *ModelSet) { s.UsePolicy = UsePolicy{Name: "a policy"} },
 	} {
 		changed := set
 		changed.Files = slices.Clone(set.Files)
@@ -1000,11 +1000,11 @@ func TestPlaceVideoModelsBindsInPlace(t *testing.T) {
 	if err := FastWan22TI2V5B.valid(); err != nil {
 		t.Fatal(err)
 	}
-	for _, s := range VideoModelSets {
+	for _, s := range ModelSets {
 		if err := s.valid(); err != nil {
 			t.Fatalf("%s: %v", s.Name, err)
 		}
-		if named, ok := VideoModelSetNamed(s.Name); !ok || named.Name != s.Name {
+		if named, ok := ModelSetNamed(s.Name); !ok || named.Name != s.Name {
 			t.Fatalf("%s is not found by name", s.Name)
 		}
 	}

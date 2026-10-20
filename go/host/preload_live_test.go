@@ -47,7 +47,7 @@ import (
 //	                           app profile redirection
 //	MODELHOST_LIVE_ENGINE_ARGS reviewed engine arguments, space separated
 //	                           (default: --ctx-size 32768 --ubatch-size 512
-//	                           --parallel 1 --flash-attn on --no-mmap)
+//	                           --parallel 1 --flash-attn on --load-mode none)
 //
 // The run fails when changed-mid-preload's queue wait, its first token less
 // the engine's own prompt time (timings.prompt_ms), passes the cancellation
@@ -76,7 +76,7 @@ func TestLivePreloadFirstAnswer(t *testing.T) {
 	sockets := need("MODELHOST_LIVE_SOCKETS")
 	arguments := strings.Fields(os.Getenv("MODELHOST_LIVE_ENGINE_ARGS"))
 	if len(arguments) == 0 {
-		arguments = strings.Fields("--ctx-size 32768 --ubatch-size 512 --parallel 1 --flash-attn on --no-mmap")
+		arguments = strings.Fields("--ctx-size 32768 --ubatch-size 512 --parallel 1 --flash-attn on --load-mode none")
 	}
 	pin, _ := PinnedEngine(runtime.GOOS, runtime.GOARCH)
 	steps := measurePreload(t, Engine{Program: program, Pin: pin, Record: EngineRecord(state, pin), Arguments: arguments,
@@ -124,7 +124,7 @@ func TestLivePreloadTokenParity(t *testing.T) {
 	sockets := need("MODELHOST_LIVE_SOCKETS")
 	arguments := strings.Fields(os.Getenv("MODELHOST_LIVE_ENGINE_ARGS"))
 	if len(arguments) == 0 {
-		arguments = strings.Fields("--ctx-size 32768 --ubatch-size 512 --parallel 1 --flash-attn on --no-mmap")
+		arguments = strings.Fields("--ctx-size 32768 --ubatch-size 512 --parallel 1 --flash-attn on --load-mode none")
 	}
 	if err := os.MkdirAll(out, 0o700); err != nil {
 		t.Fatal(err)

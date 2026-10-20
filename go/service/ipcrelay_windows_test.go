@@ -27,8 +27,8 @@ import (
 
 // templatePackage is the engine template built and packed: OA_ENGINE_PACKAGE
 // names a packed package folder, or OA_ENDPOINT_VCVARS names vcvars64.bat and
-// the test builds adopters/engine-template with build.bat and packs it with
-// pack.py. Without either the test skips.
+// the test builds testdata/engine with build.bat and packs it with pack.py.
+// Without either the test skips; a missing fixture fails it.
 func templatePackage(t *testing.T) string {
 	t.Helper()
 	if dir := os.Getenv("OA_ENGINE_PACKAGE"); dir != "" {
@@ -38,18 +38,25 @@ func templatePackage(t *testing.T) string {
 	if vcvars == "" {
 		t.Skip("set OA_ENGINE_PACKAGE to a packed engine-template, or OA_ENDPOINT_VCVARS to vcvars64.bat")
 	}
-	template, err := filepath.Abs(privateInput(t, "..", "..", "..", "..", "adopters", "engine-template"))
+	template, err := filepath.Abs(filepath.Join("testdata", "engine"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(template, "build.bat")); err != nil {
+		t.Fatal(err)
+	}
+	flat, err := filepath.Abs(filepath.Dir(privateInput(t, "..", "..", "..", "abstraction-identity")))
 	if err != nil {
 		t.Fatal(err)
 	}
 	work := t.TempDir()
 	built := filepath.Join(work, "built")
 	bat := filepath.Join(work, "build.bat")
-	script := fmt.Sprintf("@echo off\r\ncall \"%s\" \"%s\" \"%s\" || exit /b 1\r\n", filepath.Join(template, "build.bat"), vcvars, built)
+	script := fmt.Sprintf("@echo off\r\ncall \"%s\" \"%s\" \"%s\" \"%s\" || exit /b 1\r\n", filepath.Join(template, "build.bat"), vcvars, built, flat)
 	if err := os.WriteFile(bat, []byte(script), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithDeadline(context.Background(), testWaitEnd(t))
 	defer cancel()
 	if out, err := exec.CommandContext(ctx, "cmd", "/c", bat).CombinedOutput(); err != nil {
 		t.Fatalf("build.bat: %v\n%s", err, out)
@@ -68,11 +75,19 @@ type relayed struct {
 	engine   *host.IPCEngine
 	endpoint string
 	exits    chan engineproc.Exit
+	end      time.Time // when a call or wait gives up: testWaitEnd
 }
 
 func serveTemplate(t *testing.T) *relayed {
 	t.Helper()
-	pkg, err := host.OpenIPCPackage(templatePackage(t), runtime.GOOS, runtime.GOARCH)
+	return servePackage(t, templatePackage(t), nil)
+}
+
+// servePackage is serveTemplate for the package in dir; configure, when
+// set, completes the launcher's options.
+func servePackage(t *testing.T, dir string, configure func(*host.IPCEngineOptions)) *relayed {
+	t.Helper()
+	pkg, err := host.OpenIPCPackage(dir, runtime.GOOS, runtime.GOARCH)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,8 +107,12 @@ func serveTemplate(t *testing.T) *relayed {
 	var reported sync.Mutex
 	var problems []error
 	report := func(err error) { reported.Lock(); problems = append(problems, err); reported.Unlock() }
-	engine, err := host.NewIPCEngine(host.IPCEngineOptions{Package: pkg, Tree: tree, Files: files, Sockets: filepath.Join(sockets, "s"),
-		Temp: filepath.Join(state, "temp"), Exited: func(x engineproc.Exit) { exits <- x }, Report: report})
+	opts := host.IPCEngineOptions{Package: pkg, Tree: tree, Files: files, Sockets: filepath.Join(sockets, "s"),
+		Temp: filepath.Join(state, "temp"), Exited: func(x engineproc.Exit) { exits <- x }, Report: report}
+	if configure != nil {
+		configure(&opts)
+	}
+	engine, err := host.NewIPCEngine(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +136,9 @@ func serveTemplate(t *testing.T) *relayed {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer leafDone()
+	// The test's calls dial endpoint through this route after serveTemplate
+	// returns; it goes after the relay stops.
+	t.Cleanup(leafDone)
 	if err := ListenIPCRelay(r); err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +149,7 @@ func serveTemplate(t *testing.T) *relayed {
 		cancel()
 		<-done
 		if p := engine.Process(); p != nil {
-			p.Stop(10 * time.Second)
+			p.Stop(time.Until(testWaitEnd(t)))
 		}
 		reported.Lock()
 		defer reported.Unlock()
@@ -136,11 +157,11 @@ func serveTemplate(t *testing.T) *relayed {
 			t.Logf("relay report: %v", err)
 		}
 	})
-	return &relayed{relay: r, engine: engine, endpoint: endpoint, exits: exits}
+	return &relayed{relay: r, engine: engine, endpoint: endpoint, exits: exits, end: testWaitEnd(t)}
 }
 
 func (r *relayed) client() listen.FrameClient {
-	return listen.FrameClient{Endpoint: r.endpoint, Timeout: 60 * time.Second, Sessions: true}
+	return listen.FrameClient{Endpoint: r.endpoint, Timeout: time.Until(r.end), Sessions: true}
 }
 
 // MODELHOST-P1..P3: modelhost installs an oa-ipc package, starts its engine
@@ -210,20 +231,20 @@ func TestModelhostRelaysAnOAIPCEnginePackage(t *testing.T) {
 	if end.Outcome != wire.ReplyOutcomeCompleted || end.Delivery.Size != size {
 		t.Fatalf("speech end %+v after %d bytes", end, size)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithDeadline(context.Background(), r.end)
 	defer cancel()
 	audio, err := mediationcontent.Download(ctx, r.client(), end.Delivery.Digest, end.Delivery.MediaType, end.Delivery.Size, 64<<20)
 	if err != nil || int64(len(audio)) != size {
 		t.Fatalf("the speech delivery through content-reader@1: %d bytes, %v", len(audio), err)
 	}
 
-	process.Stop(10 * time.Second)
+	process.Stop(time.Until(r.end))
 	select {
 	case x := <-r.exits:
 		if x.Engine != "engine-template" || x.PID != process.PID() {
 			t.Fatalf("exit record %+v", x)
 		}
-	case <-time.After(15 * time.Second):
+	case <-time.After(time.Until(r.end)):
 		t.Fatal("no exit record after the engine stopped")
 	}
 	// The next call starts the engine again.

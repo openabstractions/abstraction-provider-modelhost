@@ -52,7 +52,7 @@ func TestLiveContainedVideoRunsOnTheGPU(t *testing.T) {
 	if setName == "" {
 		setName = LTX25.Name
 	}
-	set, ok := VideoModelSetNamed(setName)
+	set, ok := ModelSetNamed(setName)
 	if !ok {
 		t.Fatalf("no video model set is named %q", setName)
 	}

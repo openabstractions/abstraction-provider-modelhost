@@ -37,8 +37,14 @@ import (
 //     a chat request.
 
 // slotStateWithDraft is the package profile's slot_state for a build whose
-// slot files carry the draft context's state in a <file>.draft sidecar.
-const slotStateWithDraft = "target+draft"
+// slot files carry the draft context's state in a <file>.draft sidecar
+// (OA's b10825 patch). slotStateDraftInline is the slot_state of a build
+// whose slot file itself carries the draft context's state after the
+// target's (upstream save_slot_draft, b13122 and later).
+const (
+	slotStateWithDraft   = "target+draft"
+	slotStateDraftInline = "target+draft-inline"
+)
 
 // promptLayoutFlags are the launch options that change what a saved slot
 // holds: the KV cache types and the draft context.
@@ -51,8 +57,9 @@ type enginePrompts struct {
 	staging string
 	// model, engine and layout are what every envelope of this launch binds.
 	model, engine, layout string
-	// draft is set when the launch has a draft context, whose state the
-	// slot file's .draft sidecar holds.
+	// draft is set when the launch has a draft context whose state a
+	// <file>.draft sidecar holds; a build that keeps it inside the slot file
+	// leaves it unset.
 	draft bool
 }
 
@@ -76,9 +83,10 @@ func (e Engine) promptsFor(args []string, launchDir string) *enginePrompts {
 		}
 	}
 	draft := values["--spec-type"] != ""
-	if draft && e.Pin.SlotState != slotStateWithDraft {
+	if draft && e.Pin.SlotState != slotStateWithDraft && e.Pin.SlotState != slotStateDraftInline {
 		return nil
 	}
+	sidecar := draft && e.Pin.SlotState == slotStateWithDraft
 	staging := filepath.Join(launchDir, "slots")
 	if err := os.Mkdir(staging, 0o700); err != nil {
 		e.record("prompt cache", slog.String("result", "off"), slog.String("error", err.Error()))
@@ -92,7 +100,7 @@ func (e Engine) promptsFor(args []string, launchDir string) *enginePrompts {
 	}
 	slices.Sort(layout)
 	return &enginePrompts{store: e.prompts, staging: staging, model: e.promptModel,
-		engine: e.Pin.Release + ":" + program, layout: strings.Join(layout, " "), draft: draft}
+		engine: e.Pin.Release + ":" + program, layout: strings.Join(layout, " "), draft: sidecar}
 }
 
 func (p *enginePrompts) key(kind, partition, scope, prefix string) promptKey {

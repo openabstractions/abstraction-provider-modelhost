@@ -44,7 +44,7 @@ type VideoEngine struct {
 	// Record is the engine folder's metadata record (INF-F2).
 	Record string
 	// Set is the model set; New reads FastWan22TI2V5B when it is zero.
-	Set VideoModelSet
+	Set ModelSet
 	// Places is the record of where each pinned model file lies
 	// (PlaceVideoModels), and ModelRecord the metadata record of their
 	// placed proof (VideoModelPlaces, VideoModelRecord). The files stay
@@ -281,7 +281,7 @@ func CheckVideoEngine(ctx context.Context, program, record string) error {
 
 // CheckVideoModels proves set's files where places says they lie, as a
 // video does before its lease.
-func CheckVideoModels(ctx context.Context, files *programfiles.Verifier, set VideoModelSet, places, record string) error {
+func CheckVideoModels(ctx context.Context, files *programfiles.Verifier, set ModelSet, places, record string) error {
 	e := VideoEngine{Set: set, Places: places, ModelRecord: record}
 	placed, _, err := e.placed()
 	if err != nil {
@@ -602,7 +602,7 @@ func (l videoLaunch) release() error {
 // file the command line names, by the final path in where, the upscaler
 // included, and no folder (ruling 2026-11-28, amendment "the upscaler
 // folder"): OA's build takes the upscaler by file and lists no folder.
-func containedReads(set VideoModelSet, where map[string]string) []string {
+func containedReads(set ModelSet, where map[string]string) []string {
 	reads := make([]string, 0, len(set.Files))
 	for _, f := range set.Files {
 		reads = append(reads, where[f.Name])

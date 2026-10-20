@@ -41,7 +41,7 @@ func waitIdleSweeps(t *testing.T, h *Host, name string, loaded bool) bool {
 func familyHost(t *testing.T, leases *fakeLeases, clock *idleClock) *Host {
 	t.Helper()
 	requireEnginePeer(t)
-	entry := profileCatalog(modelwire.CatalogUseCode).Entries[0]
+	entry := profileEntry(t, modelwire.CatalogUseCode)
 	if entry.Family != contextFamily || engineProfiles[contextFamily].IdleMinutes != 30 {
 		t.Fatalf("curated entry %s, profile idle %d minutes", entry.Family, engineProfiles[contextFamily].IdleMinutes)
 	}

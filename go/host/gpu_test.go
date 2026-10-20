@@ -286,37 +286,16 @@ func TestVideoEngineCrashWithoutAResetStaysLost(t *testing.T) {
 	}
 }
 
-// RES-G5: in Modern Standby a video waits queued with no lease and no
-// engine; it runs once the machine wakes. A chat load in standby is refused
-// gpu:standby before any lease.
-func TestStandbyHoldsNewGPULoads(t *testing.T) {
+// RES-G5: a Kernel-Power 506 with no 507 after it, the display off, admits
+// a chat load.
+func TestStandbyAdmitsAChatLoad(t *testing.T) {
 	requireEnginePeer(t)
-	f := newVideoFixture(t)
-	leases := newFakeLeases()
 	r := newGPURig(t)
-	h := f.host(t, leases, func(o *Options) { o.GPU = r.guard })
-	r.source.events <- gpufault.Event{Kind: gpufault.StandbyEnter, Source: "Kernel-Power 506"}
-	waitUntil(t, func() bool { return r.guard.AdmitLoad(context.Background()) != nil })
-	op := startVideo(t, h, videoRequest("job-1"))
-	time.Sleep(1200 * time.Millisecond)
-	if acquires, _, _ := leases.counts(); acquires != 0 || h.Loaded(testVideoModel) {
-		t.Fatalf("a load started in standby: %d leases", acquires)
-	}
-	if status := h.VideoServer().Observe(context.Background(), testCaller, op).Status; status != wire.VideoStateQueued {
-		t.Fatalf("the video in standby is %s", status)
-	}
-	r.source.events <- gpufault.Event{Kind: gpufault.StandbyExit, Source: "Kernel-Power 507"}
-	awaitVideo(t, h, op, wire.VideoStateCompleted)
-
 	chatLeases := newFakeLeases()
 	chat := composed(t, chatLeases, func(o *Options) { o.GPU = r.guard })
-	r.source.events <- gpufault.Event{Kind: gpufault.StandbyEnter, Source: "Kernel-Power 506"}
-	waitUntil(t, func() bool { return r.guard.AdmitLoad(context.Background()) != nil })
-	if _, err := chat.Ensure(context.Background(), "tiny:1b"); WordOf(err) != gpufault.WordStandby {
-		t.Fatalf("a chat load in standby read %v", err)
-	}
-	if acquires, _, _ := chatLeases.counts(); acquires != 0 {
-		t.Fatalf("a refused chat load asked for %d leases", acquires)
+	r.guard.Report(gpufault.Event{Kind: gpufault.StandbyEnter, Source: "Kernel-Power 506"})
+	if _, err := chat.Ensure(context.Background(), "tiny:1b"); err != nil {
+		t.Fatalf("a chat load in a standby session read %v", err)
 	}
 }
 

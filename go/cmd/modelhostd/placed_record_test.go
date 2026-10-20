@@ -42,7 +42,7 @@ func TestModelsInstallRecordsPlacedVideoFiles(t *testing.T) {
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	set := host.VideoModelSet{Name: "test", Files: []host.VideoModelFile{{Name: "video.gguf", Size: int64(len(data)), SHA256: hex.EncodeToString(sum[:])}}}
+	set := host.ModelSet{Name: "test", Modality: "video", Files: []host.VideoModelFile{{Name: "video.gguf", Size: int64(len(data)), SHA256: hex.EncodeToString(sum[:])}}}
 	var errs bytes.Buffer
 	recordPlacedVideo(set, map[string]string{"video.gguf": path}, getenv, &errs)
 	e, ok := catalogue.Lookup("sha256:" + hex.EncodeToString(sum[:]))

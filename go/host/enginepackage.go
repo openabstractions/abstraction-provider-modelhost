@@ -26,8 +26,8 @@ const manifestFile = "oa-engine.json"
 // OpenAbstractions: the folder of each holds its oa-engine.json. They travel
 // inside the signed provider program, so their manifests carry its signature.
 //
-// packages/llama.cpp-vulkan is OA's llama.cpp build b10825-oa.1, Windows x64
-// Vulkan: upstream b10825 with adopters/llamacpp/oa-native.patch, built by
+// packages/llama.cpp-vulkan is OA's llama.cpp build b13171-oa.1, Windows x64
+// Vulkan: upstream b13171 with adopters/llamacpp/oa-native.patch, built by
 // adopters/llamacpp/build_native.py. The archive is that build's ZIP, named by
 // size, SHA-256 and source commit; it has no download URL. The build's
 // outputs are llama-server.exe, the libraries its import tables reach and the
@@ -48,6 +48,15 @@ const manifestFile = "oa-engine.json"
 // video addendum condition 1), recorded byte for byte from the reviewed
 // archive.
 //
+// packages/stable-diffusion.cpp-oa-ipc-vulkan is OA's sd-oa-engine build
+// master-843-462d675-oa.2, Windows x64 Vulkan: the same commit as oa.1,
+// with the patch that adds sd_set_memory_file, built by
+// adopters/sdcpp/build_native.py and packed by
+// adopters/sdcpp/package/pack.py. It serves image@1 and video@1 over OA IPC
+// and reads every model part as a loan (oa-loan:<N>) or its path. The
+// archive is that build's ZIP, named by size, SHA-256 and source commit; it
+// has no download URL.
+//
 //go:embed packages/*/oa-engine.json
 var bundledPackages embed.FS
 
@@ -56,6 +65,7 @@ const (
 	chatPackage    = "llama.cpp-vulkan"
 	videoPackage   = "stable-diffusion.cpp-vulkan"
 	oaVideoPackage = "stable-diffusion.cpp-oa-vulkan"
+	oaMediaPackage = "stable-diffusion.cpp-oa-ipc-vulkan"
 )
 
 // Wire names of the capability contracts the bundled packages serve.
@@ -103,6 +113,10 @@ func PackageOutput(m *engine.EngineManifest) int64 {
 // slot holds (EnginePin.SlotState).
 const slotStateProfileKey = "slot_state"
 
+// prefillShareProfileKey is the engine profile key whose value true states
+// that the build takes --prefill-share (EnginePin.PrefillShare).
+const prefillShareProfileKey = "prefill_share"
+
 // profileString is m's profile value under key as a string: a JSON string
 // or the bare text. A missing key is "".
 func profileString(m *engine.EngineManifest, key string) string {
@@ -141,12 +155,14 @@ func decodeManifest(r io.Reader, name string) (*engine.EngineManifest, error) {
 
 // bindingReasonFollowsKind is KIT-PK1's rule on binding.reason, which the
 // IDL cannot state between two fields: http-inherited, http-path and loopback
-// carry a reason, and oa-ipc carries none. A mismatch is bad_value.
+// carry a reason, and oa-ipc and oa-engine carry none. A mismatch is
+// bad_value.
 func bindingReasonFollowsKind(b engine.EngineBinding) error {
+	plain := b.Kind == engine.EngineBindingKindOAIPC || b.Kind == engine.EngineBindingKindOAEngine
 	switch {
-	case b.Kind == engine.EngineBindingKindOAIPC && b.Reason != "":
-		return fmt.Errorf("an oa-ipc binding takes no reason: %w", &engine.Refusal{Word: "bad_value"})
-	case b.Kind != engine.EngineBindingKindOAIPC && b.Reason == "":
+	case plain && b.Reason != "":
+		return fmt.Errorf("a %s binding takes no reason: %w", b.Kind, &engine.Refusal{Word: "bad_value"})
+	case !plain && b.Reason == "":
 		return fmt.Errorf("a %s binding needs its reason: %w", b.Kind, &engine.Refusal{Word: "bad_value"})
 	}
 	return nil
@@ -184,7 +200,7 @@ func packageReason(name string) string { return bundledPackage()[name].Binding.R
 // bundledPackage is one bundled package's manifest, decoded once.
 var bundledPackage = sync.OnceValue(func() map[string]*engine.EngineManifest {
 	out := map[string]*engine.EngineManifest{}
-	for _, name := range []string{chatPackage, videoPackage, oaVideoPackage} {
+	for _, name := range []string{chatPackage, videoPackage, oaVideoPackage, oaMediaPackage} {
 		file := path.Join("packages", name, manifestFile)
 		f, err := bundledPackages.Open(file)
 		if err != nil {
@@ -240,6 +256,7 @@ func buildPin(m *engine.EngineManifest, b engine.EngineBuild) (EnginePin, error)
 		}
 	}
 	pin.SlotState = profileString(m, slotStateProfileKey)
+	pin.PrefillShare = profileString(m, prefillShareProfileKey) == "true"
 	if err := pin.valid(); err != nil {
 		return EnginePin{}, fmt.Errorf("the engine package %s: %w", m.Name, err)
 	}

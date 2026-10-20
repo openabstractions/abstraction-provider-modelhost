@@ -77,7 +77,7 @@ func TestLiveFirstRunRankOneBench(t *testing.T) {
 	// the file read unmapped and the layer count left to the engine's own
 	// --fit, b10825's "auto". It measured that default on 2026-10-06.
 	if mode == "plain-fit" {
-		args = append(args, "--no-mmap", "--n-gpu-layers", "auto")
+		args = append(args, "--load-mode", "none", "--n-gpu-layers", "auto")
 	}
 	h, err := newTestHost(Options{
 		Models: []Model{{Name: name, Store: "live", Object: "rank-one"}},

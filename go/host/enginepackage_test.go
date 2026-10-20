@@ -59,13 +59,13 @@ func packageFiles(files []programfiles.File) []engine.PackageFile {
 // the 21 stable-diffusion.cpp files, taking none.
 func TestBundledPackagesGiveTheReviewedPins(t *testing.T) {
 	chat := reviewedChatPin()
-	if chat.Release != "b10825-oa.1" || chat.Program != "llama-server.exe" || len(chat.Files) != 18 || len(chat.Runtime.Files) != 3 ||
-		chat.Archive != "llama-b10825-oa.1-build-win-vulkan-x64.zip" || chat.ArchiveURL != "" ||
-		chat.SourceCommit != "9e0e220594af405a62835dc3a27495729fd8506b" || chat.Bundle.Name != "llama-b10825-oa-win-vulkan-x64.zip" ||
-		chat.Review != "research/security-reviews/llama.cpp-b10825-win-vulkan-x64.md" || len(chat.Excluded) != 0 || !chat.Loans {
+	if chat.Release != "b13171-oa.1" || chat.Program != "llama-server.exe" || len(chat.Files) != 18 || len(chat.Runtime.Files) != 3 ||
+		chat.Archive != "llama-b13171-oa.1-build-win-vulkan-x64.zip" || chat.ArchiveURL != "" ||
+		chat.SourceCommit != "88405c1afe4557e6e90e078650d94d61a3a568aa" || chat.Bundle.Name != "llama-b13171-oa.1-win-vulkan-x64.zip" ||
+		chat.Review != "research/security-reviews/llama.cpp-b13171-win-vulkan-x64.md" || len(chat.Excluded) != 0 || !chat.Loans {
 		t.Fatalf("chat pin %+v", chat)
 	}
-	if got := bundledPackage()[chatPackage].Profile["slot_state"]; string(got) != `"target+draft"` {
+	if got := bundledPackage()[chatPackage].Profile["slot_state"]; string(got) != `"target+draft-inline"` {
 		t.Fatalf("chat package slot_state %s", got)
 	}
 	video := reviewedVideoPin()
@@ -83,7 +83,7 @@ func TestBundledPackagesGiveTheReviewedPins(t *testing.T) {
 		}
 	}
 	// Each bundled manifest is its canonical encoding.
-	for _, name := range []string{chatPackage, videoPackage, oaVideoPackage} {
+	for _, name := range []string{chatPackage, videoPackage, oaVideoPackage, oaMediaPackage} {
 		data, err := bundledPackages.ReadFile("packages/" + name + "/" + manifestFile)
 		if err != nil {
 			t.Fatal(err)
@@ -113,7 +113,7 @@ func TestEnginePackageFolderGivesItsPin(t *testing.T) {
 		t.Fatal(err)
 	}
 	pin, ok, err := KitPin(read, engine.KitLlamacpp, chatContract, "windows", "amd64")
-	if err != nil || !ok || !pin.Loans || pin.Release != "b10825-oa.1" {
+	if err != nil || !ok || !pin.Loans || pin.Release != "b13171-oa.1" {
 		t.Fatalf("pin %+v, %v, %v", pin, ok, err)
 	}
 	if _, ok, err := KitPin(read, engine.KitLlamacpp, chatContract, "linux", "amd64"); ok || err != nil {
@@ -205,6 +205,7 @@ func TestEveryBundledPackageDeclaresItsBindingReason(t *testing.T) {
 			"the publisher's sd-server listens on TCP alone; OA's build is not installed here"},
 		oaVideoPackage: {engine.EngineBindingKindHTTPInherited, engine.KitSdcpp,
 			"sd-server serves its HTTP API until E2's sd.cpp package serves video@1 over OA IPC"},
+		oaMediaPackage: {engine.EngineBindingKindOAIPC, engine.KitSdcpp, ""},
 	}
 	folders, err := bundledPackages.ReadDir("packages")
 	if err != nil {

@@ -33,6 +33,9 @@ func TestCuratedModelDefaultsRequireCurrentMatchingProof(t *testing.T) {
 		t.Fatal("no curated code model")
 	}
 	entry := fit.Entries[0]
+	if entry.Family != "qwen4-35b-a3b" {
+		t.Fatalf("the default code model is %q", entry.Family)
+	}
 	model := Model{Name: "legacy-alias", Store: "store", Object: "opaque-object"}
 	object := Object{Store: model.Store, ID: model.Object, Locator: "weights.gguf", Size: entry.DownloadBytes}
 	proof := content.Object{Locator: object.Locator, Size: object.Size, Modified: "2026-11-02T00:00:00Z", Digest: entry.Digest, Evidence: content.EvidenceHashed}
@@ -47,7 +50,7 @@ func TestCuratedModelDefaultsRequireCurrentMatchingProof(t *testing.T) {
 	if !ok {
 		t.Fatal("no context plan for the curated code model")
 	}
-	want := []string{"--parallel", "1", "--ctx-size", strconv.FormatInt(plan.Context, 10), "--spec-type", "draft-mtp", "--spec-draft-n-max", "3"}
+	want := []string{"--parallel", "1", "--ctx-size", strconv.FormatInt(plan.Context, 10), "--spec-type", "draft-mtp", "--spec-draft-n-max", "3", "--lazy-mode", "on"}
 	if !reflect.DeepEqual(got.Arguments, want) {
 		t.Fatalf("defaults %v", got.Arguments)
 	}
@@ -79,6 +82,7 @@ func TestCuratedModelDefaultsRequireCurrentMatchingProof(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	want = append(want, "--lazy-mode", "on")
 	if args := h.modelEngine(model, object).Arguments; !reflect.DeepEqual(args, want) {
 		t.Fatalf("operator override lost: %v", args)
 	}
@@ -111,4 +115,46 @@ func TestReservedExtraRootConfigurationSuppliesNoLaunchPin(t *testing.T) {
 	if engine := h.modelEngine(model, Object{Path: root + "/model.gguf", Size: 7}); model.Content != nil || engine.modelPin != nil {
 		t.Fatal("caller-authored extra root configuration supplied origin or a launch pin")
 	}
+}
+
+// The compiled catalogue ranks Qwen4 35B first and Qwen3.6 35B second for
+// code and chat. Each launches with its own file's MTP draft layer; only
+// Qwen4 reads its per-layer table on demand, and an operator's --lazy-mode
+// keeps their choice.
+func TestCatalogueDefaultsForQwen4AndQwen36(t *testing.T) {
+	for _, use := range []modelwire.CatalogUse{modelwire.CatalogUseCode, modelwire.CatalogUseChat} {
+		fit := modelservice.FitCatalog(context.Background(), use, modelservice.CatalogSources{Pool: func(context.Context) (int64, error) { return 0, nil }, Served: func(context.Context, string) ([]modelservice.ServedFamily, error) { return nil, nil }})
+		var families []string
+		for _, e := range fit.Entries {
+			families = append(families, e.Family)
+		}
+		if !reflect.DeepEqual(families, []string{"qwen4-35b-a3b", "qwen3.6-35b-a3b"}) {
+			t.Fatalf("%v ranks %v", use, families)
+		}
+		qwen4, qwen36 := fit.Entries[0], fit.Entries[1]
+		if qwen4.Digest != "sha256:f471cd0986419792f35f7f8459f710490375c91eec7960a3a72bbde8fd50b88b" || qwen4.DownloadBytes != 36078191840 ||
+			qwen4.Source.Repo != "lmstudio-community/Qwen4-35B-A3B-GGUF" || qwen4.Source.File != "Qwen4-35B-A3B-Q4_K_M.gguf" {
+			t.Fatalf("qwen4 entry %+v", qwen4)
+		}
+		args := curatedModelArguments(nil, qwen4)
+		if !hasPair(args, "--spec-type", "draft-mtp") || !hasPair(args, "--spec-draft-n-max", "3") || !hasPair(args, "--lazy-mode", "on") {
+			t.Fatalf("qwen4 defaults %v", args)
+		}
+		if args := curatedModelArguments([]string{"--lazy-mode", "off"}, qwen4); !hasPair(args, "--lazy-mode", "off") || strings.Count(strings.Join(args, " "), "--lazy-mode") != 1 {
+			t.Fatalf("operator lazy mode lost: %v", args)
+		}
+		args = curatedModelArguments(nil, qwen36)
+		if !hasPair(args, "--spec-type", "draft-mtp") || strings.Contains(strings.Join(args, " "), "--lazy-mode") {
+			t.Fatalf("qwen3.6 defaults %v", args)
+		}
+	}
+}
+
+func hasPair(args []string, flag, value string) bool {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == flag && args[i+1] == value {
+			return true
+		}
+	}
+	return false
 }

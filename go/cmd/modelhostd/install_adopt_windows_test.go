@@ -113,13 +113,13 @@ func installAdopts(t *testing.T, kind, set string, files func(dir string) []host
 // (MODELHOST-V2, identity ID-D3).
 func TestModelsInstallAdoptsTheSetFolder(t *testing.T) {
 	t.Run("sdcpp", func(t *testing.T) {
-		saved := host.VideoModelSets
-		t.Cleanup(func() { host.VideoModelSets = saved })
+		saved := host.ModelSets
+		t.Cleanup(func() { host.ModelSets = saved })
 		installAdopts(t, "sdcpp", "adopt-test-sdcpp", func(dir string) []host.VideoModelFile {
 			set := host.FastWan22TI2V5B
 			set.Name = "adopt-test-sdcpp"
 			set.Files = standInFiles(t, dir, set.Files)
-			host.VideoModelSets = append(append([]host.VideoModelSet(nil), saved...), set)
+			host.ModelSets = append(append([]host.ModelSet(nil), saved...), set)
 			return set.Files
 		})
 	})

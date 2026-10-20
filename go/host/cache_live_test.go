@@ -635,7 +635,7 @@ func TestLiveCacheKnowledge(t *testing.T) {
 	h, err := newTestHost(Options{
 		Models: []Model{{Name: name, Store: "live", Object: "model"}},
 		Engine: Engine{Program: program, Pin: pin, Record: EngineRecord(state, pin),
-			Arguments: []string{"--ctx-size", "8192", "--ubatch-size", "512", "--parallel", "1", "--flash-attn", "on", "--no-mmap", "--log-verbosity", "4"},
+			Arguments: []string{"--ctx-size", "8192", "--ubatch-size", "512", "--parallel", "1", "--flash-attn", "on", "--load-mode", "none", "--log-verbosity", "4"},
 			Sockets:   sockets, MemoryLimit: 24 << 30, Ready: 90 * time.Second, tap: log},
 		Source: fakeSource{objects: map[string]Object{"live/model": {Store: "live", ID: "model", Path: model, File: filepath.Base(model), Family: "qwen35moe", Size: info.Size()}}},
 		Leases: newFakeLeases(), Idle: time.Hour,
@@ -1749,7 +1749,7 @@ func liveProductionCacheKnowledge(t *testing.T, diagnosticOnly bool, awakeMode .
 			t.Fatal("fixture roots must be absolute")
 		}
 	}
-	entry := profileCatalog(modelwire.CatalogUseCode).Entries[0]
+	entry := profileEntry(t, modelwire.CatalogUseCode)
 	info, err := os.Stat(model)
 	if err != nil || info.Size() != entry.DownloadBytes {
 		t.Fatalf("model size: %v %v", info, err)

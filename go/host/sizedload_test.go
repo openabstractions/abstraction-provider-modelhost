@@ -39,7 +39,7 @@ func (b *sizedBook) AcquireFree(resource string, amount int64) (res.AcquireFreeR
 func sizedHost(t *testing.T, free int64, fixture ...string) (*Host, *sizedBook, func() (string, string)) {
 	t.Helper()
 	requireEnginePeer(t)
-	entry := profileCatalog(modelwire.CatalogUseCode).Entries[0]
+	entry := profileEntry(t, modelwire.CatalogUseCode)
 	argsFile := filepath.Join(t.TempDir(), "arguments")
 	book := &sizedBook{fakeLeases: newFakeLeases(), free: free}
 	h := composed(t, book.fakeLeases, func(o *Options) {

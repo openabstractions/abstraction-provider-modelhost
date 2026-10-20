@@ -461,3 +461,25 @@ func TestAnUnpinnedModelWithHashedEvidenceKeepsThePersistedPromptCache(t *testin
 		t.Fatalf("stale evidence kept a prompt cache: %+v", prompts)
 	}
 }
+
+// A launch with a draft context keeps a persisted prompt cache only on a
+// build whose slot files carry the draft's state: the b10825 build in a
+// <file>.draft sidecar, b13122 inside the slot file itself.
+func TestPromptsForFindsTheDraftWhereTheBuildKeepsIt(t *testing.T) {
+	cases := map[string]struct{ kept, sidecar bool }{
+		"":                   {false, false},
+		slotStateWithDraft:   {true, true},
+		slotStateDraftInline: {true, false},
+	}
+	for state, want := range cases {
+		e := Engine{prompts: &promptStore{}, promptModel: "model:1"}
+		e.Pin.SlotState = state
+		p := e.promptsFor([]string{"--spec-type", "draft-mtp", "--spec-draft-n-max", "3"}, t.TempDir())
+		if (p != nil) != want.kept {
+			t.Fatalf("slot_state %q: cache kept %v, wanted %v", state, p != nil, want.kept)
+		}
+		if p != nil && (len(p.files("s0")) == 2) != want.sidecar {
+			t.Fatalf("slot_state %q: slot files %q", state, p.files("s0"))
+		}
+	}
+}

@@ -1,0 +1,316 @@
+package host
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"strconv"
+	"sync"
+	"time"
+
+	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
+	"github.com/openabstractions/abstraction-job/go/abstraction/job/acceptance"
+)
+
+const (
+	// chatRetention is how long an operation's events stay readable.
+	chatRetention = time.Minute
+	// chatKept and chatQueued bound the operations kept and waiting.
+	chatKept, chatQueued = 64, 16
+	// chatRetainedDeltas bounds one operation's retained events.
+	chatRetainedDeltas = 65536
+	// chatRetainedBytes bounds one operation's retained text, which the
+	// engine writes.
+	chatRetainedBytes = 16 << 20
+)
+
+// ChatService serves chat@3 for one model of an engine that serves
+// chat-engine@1. Start admits a request of this process's history epoch
+// and queues it; one turn runs at a time, through Turn. Observe pages an
+// operation's events; Cancel, and Idle without an observer, end it.
+type ChatService struct {
+	// Context is the serving context; every accepted turn ends with it.
+	Context context.Context
+	// Idle ends accepted work nobody observes for this long; zero keeps it
+	// until it ends or the serving context does.
+	Idle time.Duration
+	// Turn runs one request on the engine.
+	Turn ChatEngineTurn
+	// Server names this provider in an admission.
+	Server string
+
+	once    sync.Once
+	epoch   string
+	mu      sync.Mutex
+	changed chan struct{}
+	next    int64
+	ops     map[string]*chatOp
+	byKey   map[string]string
+	order   []string
+	queue   chan *chatOp
+	waiting int
+}
+
+// chatOp is one accepted chat@3 request and its events. ChatService.mu
+// owns its fields.
+type chatOp struct {
+	id, key string
+	body    []byte
+	content wire.ChatContent
+	events  []wire.ChatEvent
+	// bytes is the part text events holds.
+	bytes   int
+	ended   bool
+	outcome wire.ChatResultOutcome
+	cancel  context.CancelFunc
+	ctx     context.Context
+	idle    *time.Timer
+	// observers counts the Observe calls waiting now.
+	observers int
+}
+
+func (s *ChatService) init() {
+	s.once.Do(func() {
+		b := make([]byte, 16)
+		//unchecked: crypto/rand.Read never fails on the supported platforms
+		_, _ = rand.Read(b)
+		s.epoch = hex.EncodeToString(b)
+		s.changed = make(chan struct{})
+		s.ops = map[string]*chatOp{}
+		s.byKey = map[string]string{}
+		s.queue = make(chan *chatOp, chatQueued)
+		go s.work()
+	})
+}
+
+// Running is the number of accepted turns not yet ended; the holder's
+// yield waits for them.
+func (s *ChatService) Running() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, op := range s.ops {
+		if !op.ended {
+			n++
+		}
+	}
+	return n
+}
+
+// GetHistoryWindow answers this process's epoch and retention.
+func (s *ChatService) GetHistoryWindow() (wire.ChatHistoryRead, error) {
+	s.init()
+	return wire.ChatHistoryRead{Outcome: wire.ChatHistoryOutcomeAvailable, Window: &acceptance.HistoryWindow{
+		LogicalOwner: s.Server, HistoryEpoch: s.epoch,
+		MinimumRetentionMs: chatRetention.Milliseconds(), ResultRetentionMs: chatRetention.Milliseconds(),
+	}}, nil
+}
+
+// Start admits request, or answers the admission an equal request with the
+// same key and attempt already has.
+func (s *ChatService) Start(request wire.RequestV3) (wire.ChatAdmission, error) {
+	s.init()
+	refuse := func(outcome wire.ChatStartOutcome, reason string) (wire.ChatAdmission, error) {
+		return wire.ChatAdmission{Outcome: outcome, Reason: reason}, nil
+	}
+	switch {
+	case request.Identity.HistoryEpoch != s.epoch:
+		return refuse(wire.ChatStartOutcomeUnknown, "history_epoch")
+	case request.Target.SelectionPolicy != "":
+		return refuse(wire.ChatStartOutcomeUnavailable, "selection:unavailable")
+	case request.ModelRef != "":
+		return refuse(wire.ChatStartOutcomeUnsupported, "model_ref")
+	case len(request.Content.Messages) == 0:
+		return refuse(wire.ChatStartOutcomeInvalid, "messages")
+	case len(request.Content.RequiredExtensions) > 0:
+		return refuse(wire.ChatStartOutcomeUnsupported, "extension:"+request.Content.RequiredExtensions[0])
+	}
+	if _, _, _, _, err := s.Turn.request(request.Content); err != nil {
+		return refuse(wire.ChatStartOutcomeUnsupported, "engine:request")
+	}
+	unbound := request
+	unbound.Identity = acceptance.RequestIdentity{}
+	body, err := wire.ToJSON(unbound)
+	if err != nil {
+		return refuse(wire.ChatStartOutcomeInvalid, "request")
+	}
+	key := request.Identity.Key + "\n" + strconv.FormatInt(request.Identity.Attempt, 10)
+	model := request.Target.Model
+	if model == "" {
+		model = s.Turn.Model
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if op := s.ops[s.byKey[key]]; op != nil {
+		if !bytes.Equal(op.body, body) {
+			return refuse(wire.ChatStartOutcomeConflict, "body")
+		}
+		return s.admission(op, model), nil
+	}
+	if s.waiting >= chatQueued {
+		retry := int64(1000)
+		return wire.ChatAdmission{Outcome: wire.ChatStartOutcomeExhausted, Reason: "engine:busy", RetryAfterMs: &retry}, nil
+	}
+	s.next++
+	op := &chatOp{id: "chat-" + strconv.FormatInt(s.next, 10), key: key, body: body, content: request.Content}
+	op.ctx, op.cancel = context.WithCancel(s.Context)
+	if s.Idle > 0 {
+		op.idle = time.AfterFunc(s.Idle, op.cancel)
+	}
+	s.ops[op.id] = op
+	s.byKey[key] = op.id
+	s.order = append(s.order, op.id)
+	for i := 0; len(s.order) > chatKept && i < len(s.order); {
+		if old := s.ops[s.order[i]]; old.ended {
+			delete(s.byKey, old.key)
+			delete(s.ops, old.id)
+			s.order = append(s.order[:i], s.order[i+1:]...)
+			continue
+		}
+		i++
+	}
+	s.waiting++
+	s.queue <- op
+	return s.admission(op, model), nil
+}
+
+func (s *ChatService) admission(op *chatOp, model string) wire.ChatAdmission {
+	return wire.ChatAdmission{
+		Outcome: wire.ChatStartOutcomeAccepted, Request: op.id, Server: s.Server, Model: model,
+		RetentionMs: chatRetention.Milliseconds(), IdleMs: s.Idle.Milliseconds(), RetainedDeltas: chatRetainedDeltas,
+	}
+}
+
+// Observe answers the events from cursor, waiting up to waitMs for one when
+// none is new.
+func (s *ChatService) Observe(request string, cursor, maxDeltas, maxBytes, waitMs int64) (wire.ChatPage, error) {
+	s.init()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	op := s.ops[request]
+	if op == nil {
+		return wire.ChatPage{Outcome: wire.PageOutcomeUnknown, Next: max(cursor, 0)}, nil
+	}
+	if cursor < 0 || cursor > int64(len(op.events)) {
+		return wire.ChatPage{Outcome: wire.PageOutcomeInvalid}, nil
+	}
+	op.observers++
+	if op.idle != nil {
+		op.idle.Stop()
+	}
+	deadline := time.NewTimer(time.Duration(waitMs) * time.Millisecond)
+	for !op.ended && cursor == int64(len(op.events)) && waitMs > 0 {
+		changed := s.changed
+		s.mu.Unlock()
+		select {
+		case <-changed:
+		case <-deadline.C:
+			waitMs = 0
+		}
+		s.mu.Lock()
+	}
+	deadline.Stop()
+	op.observers--
+	if op.observers == 0 && !op.ended {
+		if op.idle != nil {
+			op.idle.Reset(s.Idle)
+		}
+	}
+	page := wire.ChatPage{Outcome: wire.PageOutcomePage, Next: cursor}
+	var size int64
+	for i := cursor; i < int64(len(op.events)) && int64(len(page.Events)) < maxDeltas; i++ {
+		e := op.events[i]
+		if e.Part != nil {
+			size += int64(len(e.Part.Text))
+		}
+		size += 128
+		if len(page.Events) > 0 && size > maxBytes {
+			break
+		}
+		page.Events = append(page.Events, e)
+	}
+	page.Next += int64(len(page.Events))
+	page.AtEnd = op.ended && page.Next == int64(len(op.events))
+	return page, nil
+}
+
+// Cancel ends request's work, or answers how it ended.
+func (s *ChatService) Cancel(request string) (wire.ChatCancellation, error) {
+	s.init()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	op := s.ops[request]
+	switch {
+	case op == nil:
+		return wire.ChatCancellation{Outcome: wire.CancelOutcomeUnknown}, nil
+	case op.ended:
+		outcome := op.outcome
+		return wire.ChatCancellation{Outcome: wire.CancelOutcomeEnded, ResultOutcome: &outcome}, nil
+	}
+	op.cancel()
+	cancelled := wire.ChatResultOutcomeCancelled
+	return wire.ChatCancellation{Outcome: wire.CancelOutcomeCancelled, ResultOutcome: &cancelled}, nil
+}
+
+// work runs the queued operations one at a time.
+func (s *ChatService) work() {
+	for {
+		var op *chatOp
+		select {
+		case op = <-s.queue:
+		case <-s.Context.Done():
+			return
+		}
+		s.mu.Lock()
+		s.waiting--
+		s.mu.Unlock()
+		result, err := s.Turn.Run(op.ctx, op.content, func(e wire.ChatEvent) error { return s.push(op, e) })
+		if err != nil && !errors.Is(err, errChatRetained) {
+			result = wire.ChatResult{Outcome: wire.ChatResultOutcomeFailed, Cause: "engine:request"}
+			//unchecked: a failed push leaves the end unrecorded, and ended below still closes the operation
+			_ = s.push(op, wire.ChatEvent{Kind: wire.ChatEventKindEnd, End: &result})
+		}
+		s.mu.Lock()
+		op.ended, op.outcome = true, result.Outcome
+		if op.idle != nil {
+			op.idle.Stop()
+		}
+		s.wake()
+		s.mu.Unlock()
+		op.cancel()
+	}
+}
+
+// errChatRetained is an operation past its retained events.
+var errChatRetained = errors.New("modelhost: the chat operation's retained events are full")
+
+// errChatBytes is an engine's text past an operation's retained bytes.
+var errChatBytes = errors.New("modelhost: the engine's text is past the chat operation's retained bytes")
+
+func (s *ChatService) push(op *chatOp, e wire.ChatEvent) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(op.events) >= chatRetainedDeltas {
+		op.cancel()
+		return errChatRetained
+	}
+	if e.Part != nil {
+		if op.bytes+len(e.Part.Text) > chatRetainedBytes {
+			op.cancel()
+			return errChatBytes
+		}
+		op.bytes += len(e.Part.Text)
+	}
+	e.Sequence = int64(len(op.events))
+	op.events = append(op.events, e)
+	s.wake()
+	return nil
+}
+
+// wake releases every waiting Observe; s.mu is held.
+func (s *ChatService) wake() {
+	close(s.changed)
+	s.changed = make(chan struct{})
+}

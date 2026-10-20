@@ -13,19 +13,19 @@ import (
 	"github.com/openabstractions/abstraction-identity/listen"
 	"github.com/openabstractions/abstraction-provider-kit/go/residency"
 	router "github.com/openabstractions/abstraction-router/go"
-	loan "github.com/openabstractions/abstraction-storage/go/abstraction/storage/loan"
+	lend2 "github.com/openabstractions/abstraction-storage/go/abstraction/storage/lend2"
 )
 
 // ResidencyBorrowing is model residency's loan@1 service (storage's generated
 // Borrowing, abstraction.storage/loan@1; STO-N3) on endpoint, trusted only
 // when the server is program, run by this account. Handles it lends arrive
 // in this process, duplicated there by the lender (KIT-MR5).
-func ResidencyBorrowing(endpoint, program string, timeout time.Duration) (loan.Borrowing, error) {
+func ResidencyBorrowing(endpoint, program string, timeout time.Duration) (lend2.Lending, error) {
 	principal, err := identity.Self()
 	if err != nil {
 		return nil, err
 	}
-	return loan.NewBorrowingClient(listen.FrameClient{Endpoint: endpoint, Timeout: timeout, MaxFrame: residency.MaxFrameBytes,
+	return lend2.NewLendingClient(listen.FrameClient{Endpoint: endpoint, Timeout: timeout, MaxFrame: residency.MaxFrameBytes,
 		Server: &listen.ServerExpectation{Principal: principal, Program: identity.CanonicalProgramPath(program)}}), nil
 }
 
@@ -61,6 +61,26 @@ func (l *engineLoan) close() {
 // takes no oa-loan model, or a model with a vision projector, which the
 // engine reads by path in 0.9.0.
 var errNoLoan = errors.New("modelhost: no model loan for this launch")
+
+// engineLoans is the loans of one launch as one: their arguments are each
+// part's own, and their handles, hand-over and close act on every loan.
+func engineLoans(loans []*engineLoan) *engineLoan {
+	all := &engineLoan{}
+	for _, l := range loans {
+		all.inherit = append(all.inherit, l.inherit...)
+	}
+	all.finish = func(deliver bool) {
+		for _, l := range loans {
+			l.handOver(deliver)
+		}
+	}
+	all.closeCopies = func() {
+		for _, l := range loans {
+			l.closeCopies()
+		}
+	}
+	return all
+}
 
 // noLoan is errNoLoan with the one-line reason the model's row shows.
 type noLoan string
@@ -113,12 +133,12 @@ func (e Engine) borrow(model, alias, lease string) (*engineLoan, error) {
 		_, size := utf8.DecodeLastRuneInString(launch)
 		launch = launch[:len(launch)-size]
 	}
-	result, err := e.Borrowing.Borrow(model, launch, []loan.Delivery{loan.DeliveryMapping, loan.DeliveryDevice},
-		[]loan.DeviceHandle{loan.DeviceHandleVkNt}, lease)
+	result, err := e.Borrowing.Lend("", model, launch, []lend2.Delivery{lend2.DeliveryMapping, lend2.DeliveryDevice},
+		[]lend2.DeviceHandle{lend2.DeviceHandleVkNt}, lease)
 	if err != nil {
 		return nil, fmt.Errorf("modelhost: borrow %s: %w", model, err)
 	}
-	if result.Outcome != loan.BorrowOutcomeLent || result.Loan == nil {
+	if result.Outcome != lend2.LendOutcomeLent || result.Loan == nil {
 		return nil, fmt.Errorf("modelhost: borrow %s: %s: %s", model, result.Outcome, result.Detail)
 	}
 	lent, err := prepareLoan(result.Loan, "weights")
@@ -136,9 +156,9 @@ func (e Engine) borrow(model, alias, lease string) (*engineLoan, error) {
 
 // lendsPinned reports whether l's weights mapping is pin's content: its
 // sha256 digest and length.
-func lendsPinned(l *loan.Loan, pin programfiles.Placed) bool {
+func lendsPinned(l *lend2.Loan, pin programfiles.Placed) bool {
 	for _, p := range l.Parts {
-		if p.Role == "weights" && p.Delivery == loan.DeliveryMapping {
+		if p.Role == "weights" && p.Delivery == lend2.DeliveryMapping {
 			return p.Digest == "sha256:"+pin.SHA256 && p.Length == pin.Size
 		}
 	}
@@ -147,7 +167,7 @@ func lendsPinned(l *loan.Loan, pin programfiles.Placed) bool {
 
 // loanHandles are the distinct handles l names in this process: its parts'
 // and its lease.
-func loanHandles(l *loan.Loan) []uintptr {
+func loanHandles(l *lend2.Loan) []uintptr {
 	seen := map[int64]bool{}
 	var handles []uintptr
 	for _, h := range append(partHandles(l), l.Lease) {
@@ -159,7 +179,7 @@ func loanHandles(l *loan.Loan) []uintptr {
 	return handles
 }
 
-func partHandles(l *loan.Loan) []int64 {
+func partHandles(l *lend2.Loan) []int64 {
 	handles := make([]int64, 0, len(l.Parts))
 	for _, p := range l.Parts {
 		handles = append(handles, p.Handle)
@@ -169,8 +189,8 @@ func partHandles(l *loan.Loan) []int64 {
 
 // lendsMapping reports whether l lends a part of role an engine maps; an
 // empty role is any part.
-func lendsMapping(l *loan.Loan, role string) bool {
-	return slices.ContainsFunc(l.Parts, func(p loan.Part) bool {
-		return p.Delivery == loan.DeliveryMapping && (role == "" || p.Role == role)
+func lendsMapping(l *lend2.Loan, role string) bool {
+	return slices.ContainsFunc(l.Parts, func(p lend2.Part) bool {
+		return p.Delivery == lend2.DeliveryMapping && (role == "" || p.Role == role)
 	})
 }

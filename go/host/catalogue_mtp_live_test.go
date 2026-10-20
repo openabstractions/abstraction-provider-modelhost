@@ -64,7 +64,7 @@ func TestLiveCatalogueMTPChat(t *testing.T) {
 		Models: []Model{{Name: name, Store: "live", Object: "mtp"}},
 		Engine: Engine{Program: program, Pin: pin, Record: EngineRecord(state, pin),
 			Arguments: []string{"--ctx-size", "32768", "--ubatch-size", "512", "--parallel", "1",
-				"--flash-attn", "on", "--no-mmap", "--spec-type", "draft-mtp", "--spec-draft-n-max", "3"},
+				"--flash-attn", "on", "--load-mode", "none", "--spec-type", "draft-mtp", "--spec-draft-n-max", "3"},
 			Sockets: sockets, MemoryLimit: 48 << 30, Ready: 10 * time.Minute, tap: log},
 		Source: fakeSource{objects: map[string]Object{"live/mtp": {Store: "live", ID: "mtp", Path: model,
 			File: filepath.Base(model), Family: "qwen35moe", Size: info.Size()}}},

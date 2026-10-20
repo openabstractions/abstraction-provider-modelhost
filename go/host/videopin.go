@@ -12,6 +12,7 @@ import (
 	"github.com/openabstractions/abstraction-identity/go/trustedpath"
 	"github.com/openabstractions/abstraction-provider-kit/go/abstraction/provider/engine"
 	"github.com/openabstractions/abstraction-provider-kit/go/sdcpp"
+	router "github.com/openabstractions/abstraction-router/go"
 
 	identity "github.com/openabstractions/abstraction-identity"
 )
@@ -77,14 +78,51 @@ var setRoles = [][]string{
 	{RoleDiffusionModel, RoleLLM, RoleVAE, RoleAudioVAE, RoleUpscaler},
 }
 
-// A VideoModelSet is one video model as data: the name callers ask for, its
-// reviewed files by role and digest, the reviewed sd-server switches it
-// always runs with, its preset and the sizes, frames, rate and first frame
-// it takes. A new model is a row of VideoModelSets plus the review its
-// Review names; no code changes.
-type VideoModelSet struct {
+// setPartRoles maps a set file's role to the role of its entry in the set's
+// manifest and to the engine package part it fills. The transformer is the
+// manifest's weights.
+var setPartRoles = map[string]struct{ entry, part string }{
+	RoleDiffusionModel: {"weights", "diffusion_model"},
+	RoleLLM:            {"text_encoder", "text_encoder"},
+	RoleT5XXL:          {"text_encoder", "text_encoder"},
+	RoleVAE:            {"vae", "vae"},
+	RoleTAE:            {"vae", "vae"},
+	RoleAudioVAE:       {"audio_vae", "audio_vae"},
+	RoleUpscaler:       {"upscaler", "upscaler"},
+}
+
+// ManifestRole is the role a set file of role takes in the set's manifest.
+func ManifestRole(role string) string { return setPartRoles[role].entry }
+
+// PackagePart is the engine package part a set file of role fills.
+func PackagePart(role string) string { return setPartRoles[role].part }
+
+// SetEntryRole is the manifest role of the entry an engine package part
+// takes from a set's loan.
+func SetEntryRole(part string) string {
+	for _, r := range setPartRoles {
+		if r.part == part {
+			return r.entry
+		}
+	}
+	return part
+}
+
+// imageSetRoles are the roles a picture set passes: its transformer, its
+// language-model text encoder and its VAE.
+var imageSetRoles = []string{RoleDiffusionModel, RoleLLM, RoleVAE}
+
+// A ModelSet is one sd.cpp model as data: the name callers ask for, the
+// modality it serves, its reviewed files by role and digest, the reviewed
+// switches it always runs with and, for video, its preset and the sizes,
+// frames, rate and first frame it takes. A new model is a row of ModelSets
+// plus the review its Review names; no code changes.
+type ModelSet struct {
 	// Name is the model name callers ask for and the router lists.
 	Name string
+	// Modality is the router modality the set serves: router.ProfileImage
+	// or router.ProfileVideo. Pickers list a set only under its modality.
+	Modality string
 	// Title is the set's display name; empty reads Name.
 	Title  string
 	Review string
@@ -129,17 +167,65 @@ type VideoTiming struct {
 	Seconds               int64
 }
 
-// VideoModelSets are the reviewed video models, by name.
-var VideoModelSets = []VideoModelSet{FastWan22TI2V5B, HummingbirdXTI2V, LTX25}
+// ModelSets are the reviewed sd.cpp models, by name.
+var ModelSets = []ModelSet{FastWan22TI2V5B, HummingbirdXTI2V, LTX25, ZImageTurbo}
 
-// VideoModelSetNamed is the set of VideoModelSets named name.
-func VideoModelSetNamed(name string) (VideoModelSet, bool) {
-	for _, s := range VideoModelSets {
+// ModelSetNamed is the set of ModelSets named name.
+func ModelSetNamed(name string) (ModelSet, bool) {
+	for _, s := range ModelSets {
 		if s.Name == name {
 			return s, true
 		}
 	}
-	return VideoModelSet{}, false
+	return ModelSet{}, false
+}
+
+// ModelSetFor is the set named name that serves modality.
+func ModelSetFor(modality, name string) (ModelSet, bool) {
+	s, ok := ModelSetNamed(name)
+	return s, ok && s.Modality == modality
+}
+
+// ModelSetsFor are the sets that serve modality, in table order.
+func ModelSetsFor(modality string) []ModelSet {
+	var out []ModelSet
+	for _, s := range ModelSets {
+		if s.Modality == modality {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// zImageRevision is the upstream repository revision the picture set's
+// files are pinned at.
+const zImageRevision = "6fc90a3b1b653e935a0d175e260736de25b84df5"
+
+// zImageFiles is the pinned revision's file root on Hugging Face.
+const zImageFiles = "https://huggingface.co/Comfy-Org/z_image_turbo/resolve/" + zImageRevision
+
+// ZImageTurbo is Z-Image-Turbo for OA's sd.cpp build: the bf16
+// transformer, the Qwen3 4B text encoder and the Flux VAE, the files
+// another engine host's picture declaration lists for the same model.
+var ZImageTurbo = ModelSet{
+	Name:     "user.Z-Image-Turbo",
+	Title:    "Z-Image-Turbo",
+	Modality: router.ProfileImage,
+	Review:   "research/security-reviews/stable-diffusion.cpp-master-843-462d675-oa.2.md",
+	Files: []VideoModelFile{
+		{Name: "z_image_turbo_bf16.safetensors", Role: RoleDiffusionModel, Size: 12309866400,
+			SHA256:   "2407613050b809ffdff18a4ac99af83ea6b95443ecebdf80e064a79c825574a6",
+			Source:   zImageFiles + "/split_files/diffusion_models/z_image_turbo_bf16.safetensors",
+			Revision: zImageRevision, License: "Apache-2.0"},
+		{Name: "qwen_3_4b.safetensors", Role: RoleLLM, Size: 8044982048,
+			SHA256:   "6c671498573ac2f7a5501502ccce8d2b08ea6ca2f661c458e708f36b36edfc5a",
+			Source:   zImageFiles + "/split_files/text_encoders/qwen_3_4b.safetensors",
+			Revision: zImageRevision, License: "Apache-2.0"},
+		{Name: "ae.safetensors", Role: RoleVAE, Size: 335304388,
+			SHA256:   "afc8e28272cd15db3919bacdb6918ce9c1ed22e96cb12c4d5ed0fba823529e38",
+			Source:   zImageFiles + "/split_files/vae/ae.safetensors",
+			Revision: zImageRevision, License: "Apache-2.0"},
+	},
 }
 
 // FastWanPreset is FastWan 2.2 TI2V 5B's preset: three DMD steps, no
@@ -152,9 +238,10 @@ var FastWanPreset = sdcpp.VideoPreset{Steps: 3, TxtCfg: 1, FlowShift: 3, SampleM
 // FastWan22TI2V5B is FastWan 2.2 TI2V 5B q8_0 with the umt5-xxl Q8_0
 // encoder and the taew2_2 decoder, pinned by the video addendum's model
 // table (metadata from the Hugging Face and GitHub APIs on 2026-10-01).
-var FastWan22TI2V5B = VideoModelSet{
-	Name:   "fastwan2.2-ti2v-5b",
-	Review: videoReview,
+var FastWan22TI2V5B = ModelSet{
+	Modality: router.ProfileVideo,
+	Name:     "fastwan2.2-ti2v-5b",
+	Review:   videoReview,
 	// Without flash attention the diffusion model's attention at
 	// 1280x704x121 passed 87 GB of commit and ran the device out of memory;
 	// with it and a tiled decode the run peaked at 32.8 GB
@@ -199,13 +286,14 @@ var HummingbirdPreset = sdcpp.VideoPreset{Steps: 3, TxtCfg: 1, FlowShift: 10, Sa
 	Sigmas: []float64{1, 0.967742, 0.909091, 0}}
 
 // HummingbirdXTI2V is AMD's Hummingbird-XT image-to-video transformer, the
-// one MuseTree's Idea Clip runs, read where ASUS's AI store keeps it, with
+// one a showcase app's Idea Clip runs, read where ASUS's AI store keeps it, with
 // OA's pinned umt5-xxl encoder and the taew2_2 decoder (TurboVAED needs a
 // PyTorch engine), under the file review hummingbirdReview names and AMD's
 // Responsible AI Use Policy.
-var HummingbirdXTI2V = VideoModelSet{
-	Name:   "hummingbird-xt-i2v",
-	Review: hummingbirdReview,
+var HummingbirdXTI2V = ModelSet{
+	Modality: router.ProfileVideo,
+	Name:     "hummingbird-xt-i2v",
+	Review:   hummingbirdReview,
 	// Flash attention as for FastWan; 512x512 decodes without tiling.
 	Options:    []string{"--diffusion-fa"},
 	Preset:     HummingbirdPreset,
@@ -282,10 +370,11 @@ var LTXGemmaBF16 = VideoModelFile{Name: "gemma4-12b-with-proj-ltx-2.5-bf16.safet
 // the transformer's equals its LFS SHA-256 at the GGUF revision, and each
 // Lightricks file's LFS pointer rebuilt from its SHA-256 and size equals
 // the pointer blob at Lightricks' revision.
-var LTX25 = VideoModelSet{
-	Name:   "ltx-2.5",
-	Title:  "LTX-2.5 (video with sound)",
-	Review: ltxReview,
+var LTX25 = ModelSet{
+	Modality: router.ProfileVideo,
+	Name:     "ltx-2.5",
+	Title:    "LTX-2.5 (video with sound)",
+	Review:   ltxReview,
 	// Flash attention in the transformer, and a decode tiled in space and
 	// time: research runs 3c and 3d.
 	Options:    []string{"--diffusion-fa", "--vae-tiling", "--temporal-tiling"},
@@ -336,7 +425,7 @@ func Derived(f VideoModelFile) (VideoModelFile, bool) {
 }
 
 // DisplayTitle is the set's title, or its name.
-func (s VideoModelSet) DisplayTitle() string {
+func (s ModelSet) DisplayTitle() string {
 	if s.Title != "" {
 		return s.Title
 	}
@@ -345,10 +434,10 @@ func (s VideoModelSet) DisplayTitle() string {
 
 // LeaseBytes is what the set's lease asks for: the measured peak, or the
 // files' size where no peak is recorded or the files are larger.
-func (s VideoModelSet) LeaseBytes() int64 { return max(s.Size(), s.PeakBytes) }
+func (s ModelSet) LeaseBytes() int64 { return max(s.Size(), s.PeakBytes) }
 
 // Size is the set's total size, the lease's admission estimate.
-func (s VideoModelSet) Size() int64 {
+func (s ModelSet) Size() int64 {
 	var n int64
 	for _, f := range s.Files {
 		n += f.Size
@@ -357,7 +446,7 @@ func (s VideoModelSet) Size() int64 {
 }
 
 // File is the file of the set passed with role.
-func (s VideoModelSet) File(role string) (VideoModelFile, bool) {
+func (s ModelSet) File(role string) (VideoModelFile, bool) {
 	for _, f := range s.Files {
 		if f.Role == role {
 			return f, true
@@ -367,9 +456,9 @@ func (s VideoModelSet) File(role string) (VideoModelFile, bool) {
 }
 
 // valid refuses a set that cannot be enforced as written.
-func (s VideoModelSet) valid() error {
+func (s ModelSet) valid() error {
 	if s.Name == "" || len(s.Files) == 0 {
-		return errors.New("the video model set names no files")
+		return errors.New("the model set names no files")
 	}
 	if err := validFiles(s.Name, s.Files); err != nil {
 		return err
@@ -377,10 +466,29 @@ func (s VideoModelSet) valid() error {
 	roles := map[string]bool{}
 	for _, f := range s.Files {
 		if roles[f.Role] {
-			return fmt.Errorf("the video model set names two files for %s", f.Role)
+			return fmt.Errorf("the model set names two files for %s", f.Role)
 		}
 		roles[f.Role] = true
 	}
+	switch s.Modality {
+	case router.ProfileVideo:
+		return s.validVideo(roles)
+	case router.ProfileImage:
+		if len(roles) != len(imageSetRoles) {
+			return errors.New("the picture set's roles are not a transformer, a text encoder and a VAE")
+		}
+		for _, r := range imageSetRoles {
+			if !roles[r] {
+				return fmt.Errorf("the picture set has no %s file", r)
+			}
+		}
+		return nil
+	}
+	return fmt.Errorf("the model set's modality %q is neither image nor video", s.Modality)
+}
+
+// validVideo refuses a video set that cannot be enforced as written.
+func (s ModelSet) validVideo(roles map[string]bool) error {
 	known := false
 	for _, want := range setRoles {
 		match := len(want) == len(roles)
@@ -459,12 +567,12 @@ func (s VideoModelSet) valid() error {
 // VideoModelPlaces is the record of where each pinned file of set was
 // found, and VideoModelRecord the metadata record its placed proof keeps,
 // both in the provider's private state.
-func VideoModelPlaces(stateDir string, set VideoModelSet) string {
+func VideoModelPlaces(stateDir string, set ModelSet) string {
 	return filepath.Join(stateDir, "models-"+set.Name+".places")
 }
 
 // VideoModelRecord is the metadata record of the set's placed files.
-func VideoModelRecord(stateDir string, set VideoModelSet) string {
+func VideoModelRecord(stateDir string, set ModelSet) string {
 	return filepath.Join(stateDir, "models-"+set.Name+".files")
 }
 
@@ -479,7 +587,7 @@ func VideoEngineRecord(stateDir string, pin EnginePin) string {
 // for an engine). A candidate whose digest differs is refused and the
 // search goes on; a file no search proves is the error, naming each refused
 // candidate. The record at places then names where each file was found.
-func PlaceVideoModels(ctx context.Context, set VideoModelSet, searches []ModelSearch, places string) (map[string]string, error) {
+func PlaceVideoModels(ctx context.Context, set ModelSet, searches []ModelSearch, places string) (map[string]string, error) {
 	if err := set.valid(); err != nil {
 		return nil, err
 	}
@@ -488,20 +596,20 @@ func PlaceVideoModels(ctx context.Context, set VideoModelSet, searches []ModelSe
 
 // readPlaces reads the record PlaceVideoModels wrote, refusing one that
 // names a file of no pin or misses one.
-func readPlaces(places string, set VideoModelSet) (map[string]string, error) {
+func readPlaces(places string, set ModelSet) (map[string]string, error) {
 	where, _, err := readPlacesOwned(places, set)
 	return where, err
 }
 
 // readPlacesOwned reads the record PlaceVideoModels wrote: where each file
 // lies and the owners it may have to be trusted in place.
-func readPlacesOwned(places string, set VideoModelSet) (map[string]string, map[string]trustedpath.Owners, error) {
+func readPlacesOwned(places string, set ModelSet) (map[string]string, map[string]trustedpath.Owners, error) {
 	return readFilePlaces(places, set.Name, set.Files, kindSdCpp)
 }
 
 // RecordedSetFolders are the folders directly under root that a recorded
 // set uses: one holding a file a places record in state names
-// (VideoModelPlaces), or one named as a set of VideoModelSets is. Only these
+// (VideoModelPlaces), or one named as a set of ModelSets is. Only these
 // are the model host's set folders; the PyTorch provider records its own.
 func RecordedSetFolders(root, state string) ([]string, error) {
 	seen := map[string]bool{}
@@ -521,7 +629,7 @@ func RecordedSetFolders(root, state string) ([]string, error) {
 			out = append(out, dir)
 		}
 	}
-	for _, set := range VideoModelSets {
+	for _, set := range ModelSets {
 		add(filepath.Join(root, set.Name))
 		if state == "" {
 			continue
@@ -543,3 +651,9 @@ func RecordedSetFolders(root, state string) ([]string, error) {
 
 // kindSdCpp names the models install kind a refusal points to.
 const kindSdCpp = "sdcpp"
+
+// PlacedSetFiles is where an earlier models install found each file of set,
+// from its places record in state: file name to path.
+func PlacedSetFiles(state string, set ModelSet) (map[string]string, error) {
+	return readPlaces(VideoModelPlaces(state, set), set)
+}

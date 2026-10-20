@@ -21,7 +21,7 @@ import (
 	"github.com/openabstractions/abstraction-provider-kit/go/providerhost"
 	resource "github.com/openabstractions/abstraction-resource/go/client"
 	"github.com/openabstractions/abstraction-resource/go/holder"
-	loan "github.com/openabstractions/abstraction-storage/go/abstraction/storage/loan"
+	lend2 "github.com/openabstractions/abstraction-storage/go/abstraction/storage/lend2"
 
 	"github.com/openabstractions/abstraction-provider-modelhost/go/host"
 	"github.com/openabstractions/abstraction-provider-modelhost/go/service"
@@ -29,7 +29,9 @@ import (
 
 const packageUsage = `Usage: modelhostd serve-package --endpoint NAME --package DIR [options]
 
-Serves one engine package whose binding is oa-ipc (provider kit KIT-PK4).
+Serves one engine package whose binding is oa-ipc (provider kit KIT-PK4)
+or oa-engine. An oa-engine package's engine takes its channel and its lent
+weights from modelhostd, which serves chat@3 on its chat-engine@1.
 The package folder holds oa-engine.json and one folder per build,
 os-arch-backend. modelhostd installs this platform's build into its state
 folder, proved against the manifest's pins and read-only to the account,
@@ -61,22 +63,46 @@ runtime refuses its declaration with engine-package:by-path (MODELHOST-P1).
   --option NAME=VALUE      fills {option:NAME}, repeatable
 `
 
+const mediaPackageUsage = `Usage: modelhostd serve --media-package --endpoint NAME --model NAME [options]
+
+Serves abstraction.inference/image@1 from the bundled picture package, OA's
+sd-oa-engine build, installed in the state folder by 'modelhostd engine
+install --media-package'. The installed build must prove against its record
+and its pins; otherwise serve refuses. The options are serve-package's,
+without --package, and --model names the picture model it serves. --set
+names the set's manifest id: residency lends its parts with one loan, and
+--part gives each part's file where that loan fails.
+`
+
 // packageContentLimit bounds one upload into this provider's content store.
 const packageContentLimit = 16 << 20
 
-func runServePackage(args []string, stdout, stderr io.Writer, getenv func(string) string) int {
+// runServePackage serves one oa-ipc package: a developer's package folder,
+// or with media the bundled picture package installed in the state folder.
+func runServePackage(args []string, stdout, stderr io.Writer, getenv func(string) string, media bool) int {
+	command, text := "serve-package", packageUsage
+	if media {
+		command, text = "serve --media-package", mediaPackageUsage
+	}
 	if wantsHelp(args) {
-		if _, err := io.WriteString(stdout, packageUsage); err != nil {
+		if _, err := io.WriteString(stdout, text); err != nil {
 			return 1
 		}
 		return 0
 	}
-	fs := flag.NewFlagSet("serve-package", flag.ContinueOnError)
+	fs := flag.NewFlagSet(command, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	//unchecked: usage text on a help/error path
-	fs.Usage = func() { fmt.Fprint(stderr, packageUsage) }
+	fs.Usage = func() { fmt.Fprint(stderr, text) }
 	endpoint := fs.String("endpoint", "", "")
-	dir := fs.String("package", "", "")
+	var dir, model *string
+	setManifest := new(string)
+	if media {
+		model = fs.String("model", "", "")
+		setManifest = fs.String("set", "", "")
+	} else {
+		dir = fs.String("package", "", "")
+	}
 	var runtimePrograms repeated
 	fs.Var(&runtimePrograms, "runtime-program", "")
 	stateDir := fs.String("state", "", "")
@@ -97,10 +123,15 @@ func runServePackage(args []string, stdout, stderr io.Writer, getenv func(string
 	}
 	fail := func(status int, format string, a ...any) int {
 		//unchecked: CLI output; the exit status carries the outcome
-		fmt.Fprintf(stderr, "modelhostd serve-package: "+format+"\n", a...)
+		fmt.Fprintf(stderr, "modelhostd "+command+": "+format+"\n", a...)
 		return status
 	}
-	if *endpoint == "" || *dir == "" || fs.NArg() != 0 {
+	switch {
+	case fs.NArg() != 0:
+		return fail(2, "unexpected arguments %q", fs.Args())
+	case media && (*endpoint == "" || *model == ""):
+		return fail(2, "--endpoint and --model are required")
+	case !media && (*endpoint == "" || *dir == ""):
 		return fail(2, "--endpoint and --package are required")
 	}
 	address, err := serveEndpoint(*endpoint)
@@ -118,7 +149,12 @@ func runServePackage(args []string, stdout, stderr io.Writer, getenv func(string
 			return fail(1, "resource endpoint: %v", err)
 		}
 	}
-	pkg, err := host.OpenIPCPackage(*dir, runtime.GOOS, runtime.GOARCH)
+	var pkg *host.IPCPackage
+	if media {
+		pkg, err = host.MediaPackage(runtime.GOOS, runtime.GOARCH)
+	} else {
+		pkg, err = host.OpenIPCPackage(*dir, runtime.GOOS, runtime.GOARCH)
+	}
 	if err != nil {
 		return fail(2, "%v", err)
 	}
@@ -154,10 +190,16 @@ func runServePackage(args []string, stdout, stderr io.Writer, getenv func(string
 			return fail(2, "the engine package %s needs its %s part: give --part or --lend", pkg.Name(), role)
 		}
 	}
-	var borrowing loan.Borrowing
-	if len(lent) > 0 {
+	var borrowing lend2.Lending
+	switch {
+	case *setManifest != "" && *residencyEndpoint == "" && *residencyProgram == "":
+		// The installed model residency beside this program lends the set.
+		if borrowing, err = residencyBorrowing(residencyName); err != nil {
+			return fail(1, "model residency: %v", err)
+		}
+	case len(lent) > 0 || *setManifest != "":
 		if *residencyEndpoint == "" || *residencyProgram == "" {
-			return fail(2, "--lend needs --residency-endpoint and --residency-program")
+			return fail(2, "--lend and --set need --residency-endpoint and --residency-program")
 		}
 		if borrowing, err = host.ResidencyBorrowing(*residencyEndpoint, *residencyProgram, 30*time.Second); err != nil {
 			return fail(1, "model residency: %v", err)
@@ -188,7 +230,12 @@ func runServePackage(args []string, stdout, stderr io.Writer, getenv func(string
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	tree, err := pkg.Install(ctx, files, root, record)
+	var tree programfiles.Tree
+	if media {
+		tree, err = pkg.InstalledTree(ctx, files, state)
+	} else {
+		tree, err = pkg.Install(ctx, files, root, record)
+	}
 	if err != nil {
 		return fail(1, "install: %v", err)
 	}
@@ -200,7 +247,7 @@ func runServePackage(args []string, stdout, stderr io.Writer, getenv func(string
 	}
 	launches, err := host.NewIPCEngine(host.IPCEngineOptions{Package: pkg, Tree: tree, Files: files, Temp: temp,
 		Logger: logger, Ready: *ready, MemoryLimit: *memoryLimit, Exited: engineExitReport(stderr, logger),
-		Report: report, Watch: 30 * time.Second, Parts: parts, Options: options, Borrowing: borrowing})
+		Report: report, Watch: 30 * time.Second, Parts: parts, Options: options, Borrowing: borrowing, Set: *setManifest, Context: ctx})
 	if err != nil {
 		return fail(2, "%v", err)
 	}
@@ -227,8 +274,12 @@ func runServePackage(args []string, stdout, stderr io.Writer, getenv func(string
 	}
 	relay.Holder = h
 	// A developer's package by path runs only on engine check's isolated
-	// runtime, which alone declares one (architect ruling 48.4).
-	logger.Info("engine package served by path for engine check", "engine", pkg.Name(), "publisher", pkg.Manifest.Publisher, "package", *dir)
+	// runtime, which alone declares one.
+	if media {
+		logger.Info("bundled picture package served", "engine", pkg.Name(), "model", *model)
+	} else {
+		logger.Info("engine package served by path for engine check", "engine", pkg.Name(), "publisher", pkg.Manifest.Publisher, "package", *dir)
+	}
 	if err := service.ListenIPCRelay(relay); err != nil {
 		return fail(1, "%v", err)
 	}
@@ -238,7 +289,7 @@ func runServePackage(args []string, stdout, stderr io.Writer, getenv func(string
 		h.Run(ctx)
 	}()
 	//unchecked: CLI output
-	fmt.Fprintf(stdout, "modelhostd serving %v of the engine package %s on %s\n", pkg.Manifest.Serves, pkg.Name(), address)
+	fmt.Fprintf(stdout, "modelhostd serving %v of the engine package %s on %s\n", pkg.Contracts(), pkg.Name(), address)
 	serveErr := relay.Serve(ctx)
 	if err := errors.Join(serveErr, stopPackageHolder(stop, holderDone, h, pkg.Name())); err != nil {
 		return fail(1, "%v", err)

@@ -231,6 +231,9 @@ func ProviderConfig(model *host.Host, r *router.Router, report func(error)) infe
 			duration := measured.Milliseconds
 			result := inference.ExecutionPreparation{Ready: err == nil, Timing: inference.PreparationTiming{
 				LoadMS: &duration, Load: measured.State, LoadBytes: measured.Bytes}}
+			if err == nil {
+				result.Resources = model.Resources()
+			}
 			if err != nil {
 				word := host.WordOf(err)
 				if inference.FreeCapacityAdmission(ctx) && word == "resources:held" {

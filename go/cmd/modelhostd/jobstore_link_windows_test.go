@@ -23,8 +23,8 @@ import (
 // root. args are the models install arguments without --job-store.
 func stageFromJobStore(t *testing.T, extra bool) (from string, getenv func(string) string, args []string) {
 	t.Helper()
-	saved := host.VideoModelSets
-	t.Cleanup(func() { host.VideoModelSets = saved })
+	saved := host.ModelSets
+	t.Cleanup(func() { host.ModelSets = saved })
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -65,7 +65,7 @@ func stageFromJobStore(t *testing.T, extra bool) (from string, getenv func(strin
 		sum := sha256.Sum256(data)
 		set.Files[i].Size, set.Files[i].SHA256, set.Files[i].GitBlobSHA1 = int64(len(data)), hex.EncodeToString(sum[:]), ""
 	}
-	host.VideoModelSets = append(append([]host.VideoModelSet(nil), saved...), set)
+	host.ModelSets = append(append([]host.ModelSet(nil), saved...), set)
 	args = []string{"models", "install", "--kind", "sdcpp", "--set", set.Name, "--from", from, "--models-root", root,
 		"--home", filepath.Join(base, "home"), "--state", state}
 	return from, getenv, args

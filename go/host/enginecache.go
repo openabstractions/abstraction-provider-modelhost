@@ -56,6 +56,10 @@ type engineProfile struct {
 	// reserve names both, and reasoning stays bounded.
 	ReasoningBudgets       map[string]int `json:"reasoning_budgets"`
 	DefaultReasoningEffort string         `json:"default_reasoning_effort"`
+	// PrefillShareTokens is --prefill-share for a launch with more than one
+	// slot: the prompt tokens one slot reads in an engine step that also
+	// decodes another slot's reply. Zero leaves a prompt the whole batch.
+	PrefillShareTokens int `json:"prefill_share_tokens"`
 }
 
 // slotContextDivided is the slot_context word for llama.cpp's non-unified
@@ -82,7 +86,7 @@ var engineProfiles = func() map[string]engineProfile {
 			p.CheckpointCapMiB < 0 || p.CheckpointCapMiB > 1<<20 || p.CheckpointBytesPerToken > 0 && p.CheckpointCapMiB < p.CheckpointMiB || p.AutoSlots <= 0 || (p.SlotContext != "" && p.SlotContext != slotContextDivided) ||
 			p.IdleMinutes < 0 || p.IdleMinutes > 24*60 || p.AnswerReserveTokens < 0 || p.AnswerReserveTokens > 1<<20 ||
 			p.AnswerReserveTokens > 0 && p.ReasoningBudgetMessage == "" || len(p.ReasoningBudgetMessage) > 1024 ||
-			p.AnswerReserveTokens > 0 && p.ReasoningBudgets[p.DefaultReasoningEffort] <= 0 {
+			p.AnswerReserveTokens > 0 && p.ReasoningBudgets[p.DefaultReasoningEffort] <= 0 || p.PrefillShareTokens < 0 || p.PrefillShareTokens > 1<<16 {
 			panic("modelhost: unbounded engine profile")
 		}
 		for effort, budget := range p.ReasoningBudgets {
@@ -139,6 +143,9 @@ func profileCache(family string, configured []string, resident int) engineCache 
 	if p.SlotContext == slotContextDivided && divided {
 		window /= int64(slots)
 	}
+	if slots > 1 {
+		c.prefillShare = p.PrefillShareTokens
+	}
 	each, count := checkpointForecast(p, window)
 	c.checkpoints = count
 	if slots > math.MaxInt/each {
@@ -188,6 +195,9 @@ type engineCache struct {
 	// idle is the family's own idle time, zero for the declared --idle
 	// (MODELHOST-H8).
 	idle time.Duration
+	// prefillShare is the profile's prefill_share_tokens for a launch with
+	// more than one slot, zero otherwise.
+	prefillShare int
 }
 
 func (c engineCache) arguments() []string {
@@ -209,6 +219,17 @@ func (c engineCache) arguments() []string {
 		args = append(args, "--parallel", strconv.Itoa(c.slots))
 	}
 	return args
+}
+
+// prefillArguments are the launch options that keep a slot decoding while
+// another slot reads a long prompt, for a build whose package states
+// prefill_share: each engine step then reads at most prefillShare tokens of
+// one prompt beside the decoding slots' tokens.
+func (c engineCache) prefillArguments(pin EnginePin) []string {
+	if !pin.PrefillShare || c.prefillShare <= 0 {
+		return nil
+	}
+	return []string{"--prefill-share", strconv.Itoa(c.prefillShare)}
 }
 
 // pinsSlots reports that the engine gets a cacheSlots table, so every chat

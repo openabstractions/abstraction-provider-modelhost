@@ -244,7 +244,7 @@ func runModels(args []string, stdout, stderr io.Writer, getenv func(string) stri
 	if *kind != kindSdCpp {
 		return fail(2, "--kind sdcpp names a video model set; llama.cpp models are store objects (--model)")
 	}
-	set, ok := host.VideoModelSetNamed(*setName)
+	set, ok := host.ModelSetNamed(*setName)
 	if !ok {
 		return fail(2, "no reviewed video model set is named %q", *setName)
 	}
@@ -356,7 +356,7 @@ func protectModelFolders(root, state string, linkRoots []string, dryRun bool, st
 // path readers"): sd-server reads it by path, so its plain file stays and
 // no package of it is built, from before its first launch. A store the
 // runtime has not made yet records nothing, with one line.
-func recordPlacedVideo(set host.VideoModelSet, found map[string]string, getenv func(string) string, stderr io.Writer) {
+func recordPlacedVideo(set host.ModelSet, found map[string]string, getenv func(string) string, stderr io.Writer) {
 	logf := func(format string, args ...any) {
 		//unchecked: CLI diagnostics; the install's outcome is its exit code
 		fmt.Fprintln(stderr, "modelhostd models install: "+fmt.Sprintf(format, args...))

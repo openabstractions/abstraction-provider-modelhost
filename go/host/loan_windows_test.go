@@ -17,7 +17,7 @@ import (
 
 	"github.com/openabstractions/abstraction-facade/go/programfiles"
 	res "github.com/openabstractions/abstraction-resource/go/client"
-	loan "github.com/openabstractions/abstraction-storage/go/abstraction/storage/loan"
+	lend2 "github.com/openabstractions/abstraction-storage/go/abstraction/storage/lend2"
 	"golang.org/x/sys/windows"
 )
 
@@ -66,9 +66,9 @@ func lentHandles(t *testing.T) (section, lease uintptr, leaseReader windows.Hand
 func TestALoanBecomesTheEnginesOaLoanArgument(t *testing.T) {
 	section, lease, leaseReader := lentHandles(t)
 	defer windows.CloseHandle(leaseReader)
-	backing := loan.BackingSection
-	l := &loan.Loan{ID: "loan-1", Model: loanModel, Residence: loan.ResidenceMemory, Proven: true, Lease: int64(lease),
-		Parts: []loan.Part{{Role: "weights", Digest: loanModel, Length: 4096, Delivery: loan.DeliveryMapping,
+	backing := lend2.BackingSection
+	l := &lend2.Loan{ID: "loan-1", Program: "modelhost", Object: loanModel, Residence: lend2.ResidenceMemory, Proven: true, Lease: int64(lease),
+		Parts: []lend2.Part{{Role: "weights", Digest: loanModel, Length: 4096, Delivery: lend2.DeliveryMapping,
 			Backing: &backing, Handle: int64(section)}}}
 	lent, err := prepareLoan(l, "weights")
 	if err != nil {
@@ -103,7 +103,7 @@ func TestALoanBecomesTheEnginesOaLoanArgument(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := loan.Decode(document)
+	got, err := lend2.Decode(document)
 	if err != nil || got.ID != "loan-1" || got.Lease != int64(lease) || len(got.Parts) != 1 || got.Parts[0].Handle != int64(section) {
 		t.Fatalf("the document decodes to %+v, %v", got, err)
 	}
@@ -121,10 +121,10 @@ func TestALoanBecomesTheEnginesOaLoanArgument(t *testing.T) {
 func TestPreparedLoanCancellationDiscardsTheDocument(t *testing.T) {
 	section, lease, leaseReader := lentHandles(t)
 	defer windows.CloseHandle(leaseReader)
-	backing := loan.BackingSection
-	lent, err := prepareLoan(&loan.Loan{ID: "cancelled-loan", Model: loanModel, Residence: loan.ResidenceMemory,
-		Proven: true, Lease: int64(lease), Parts: []loan.Part{{Role: "weights", Digest: loanModel,
-			Length: 4096, Delivery: loan.DeliveryMapping, Backing: &backing, Handle: int64(section)}}}, "weights")
+	backing := lend2.BackingSection
+	lent, err := prepareLoan(&lend2.Loan{ID: "cancelled-loan", Program: "modelhost", Object: loanModel, Residence: lend2.ResidenceMemory,
+		Proven: true, Lease: int64(lease), Parts: []lend2.Part{{Role: "weights", Digest: loanModel,
+			Length: 4096, Delivery: lend2.DeliveryMapping, Backing: &backing, Handle: int64(section)}}}, "weights")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,11 +163,11 @@ func TestModelLoanHandoverFollowsTheBindAttempt(t *testing.T) {
 			const model = "tiny:1b"
 			section, lease, leaseReader := lentHandles(t)
 			t.Cleanup(func() { windows.CloseHandle(leaseReader) })
-			backing := loan.BackingSection
-			document := &loan.Loan{ID: "fixture-loan", Model: loanModel, Residence: loan.ResidenceMemory,
-				Proven: true, Lease: int64(lease), Parts: []loan.Part{{Role: "weights", Digest: loanModel,
-					Length: 4096, Delivery: loan.DeliveryMapping, Backing: &backing, Handle: int64(section)}}}
-			borrowing := &fakeBorrowing{result: loan.BorrowResult{Outcome: loan.BorrowOutcomeLent, Loan: document}}
+			backing := lend2.BackingSection
+			document := &lend2.Loan{ID: "fixture-loan", Program: "modelhost", Object: loanModel, Residence: lend2.ResidenceMemory,
+				Proven: true, Lease: int64(lease), Parts: []lend2.Part{{Role: "weights", Digest: loanModel,
+					Length: 4096, Delivery: lend2.DeliveryMapping, Backing: &backing, Handle: int64(section)}}}
+			borrowing := &fakeBorrowing{result: lend2.LendResult{Outcome: lend2.LendOutcomeLent, Loan: document}}
 			t.Cleanup(func() {
 				if len(borrowing.calls) == 0 {
 					windows.CloseHandle(windows.Handle(section))
@@ -258,7 +258,7 @@ func TestModelLoanHandoverFollowsTheBindAttempt(t *testing.T) {
 			if bindingCalls.Load() != 1 || diagnostics.Load() != wantReports || !h.Loaded(model) {
 				t.Fatalf("binding calls=%d, reports=%d, resident=%v", bindingCalls.Load(), diagnostics.Load(), h.Loaded(model))
 			}
-			want := loan.Encode(document)
+			want := lend2.Encode(document)
 			ticker := time.NewTicker(time.Millisecond)
 			defer ticker.Stop()
 			for {
@@ -289,9 +289,9 @@ func TestModelLoanHandoverFollowsTheBindAttempt(t *testing.T) {
 func TestALoanWithoutWeightsClosesWhatItWasLent(t *testing.T) {
 	section, lease, leaseReader := lentHandles(t)
 	defer windows.CloseHandle(leaseReader)
-	backing := loan.BackingSection
-	l := &loan.Loan{ID: "loan-2", Model: loanModel, Residence: loan.ResidenceMemory, Lease: int64(lease),
-		Parts: []loan.Part{{Role: "projector", Digest: loanModel, Length: 4096, Delivery: loan.DeliveryMapping,
+	backing := lend2.BackingSection
+	l := &lend2.Loan{ID: "loan-2", Program: "modelhost", Object: loanModel, Residence: lend2.ResidenceMemory, Lease: int64(lease),
+		Parts: []lend2.Part{{Role: "projector", Digest: loanModel, Length: 4096, Delivery: lend2.DeliveryMapping,
 			Backing: &backing, Handle: int64(section)}}}
 	if _, err := prepareLoan(l, "weights"); err == nil {
 		t.Fatal("a loan without weights was prepared")
@@ -311,11 +311,11 @@ func TestALoanOfOtherBytesThanThePinIsGivenBack(t *testing.T) {
 	const pinned = "1111111111111111111111111111111111111111111111111111111111111111"
 	lend := func(digest string, length int64) (*fakeBorrowing, []uintptr, windows.Handle) {
 		section, lease, leaseReader := lentHandles(t)
-		backing := loan.BackingSection
-		l := &loan.Loan{ID: "loan-pin", Model: loanModel, Residence: loan.ResidenceMemory, Proven: true, Lease: int64(lease),
-			Parts: []loan.Part{{Role: "weights", Digest: digest, Length: length, Delivery: loan.DeliveryMapping,
+		backing := lend2.BackingSection
+		l := &lend2.Loan{ID: "loan-pin", Program: "modelhost", Object: loanModel, Residence: lend2.ResidenceMemory, Proven: true, Lease: int64(lease),
+			Parts: []lend2.Part{{Role: "weights", Digest: digest, Length: length, Delivery: lend2.DeliveryMapping,
 				Backing: &backing, Handle: int64(section)}}}
-		return &fakeBorrowing{result: loan.BorrowResult{Outcome: loan.BorrowOutcomeLent, Loan: l}}, []uintptr{section, lease}, leaseReader
+		return &fakeBorrowing{result: lend2.LendResult{Outcome: lend2.LendOutcomeLent, Loan: l}}, []uintptr{section, lease}, leaseReader
 	}
 	pin := &programfiles.Placed{SHA256: pinned, Size: 4096}
 	for name, c := range map[string]struct {
@@ -358,11 +358,11 @@ func TestALoansDevicePartsAreInheritedLikeItsSections(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	file := loan.BackingFile
-	vk := loan.DeviceHandleVkNt
-	l := &loan.Loan{ID: "loan-3", Model: loanModel, Residence: loan.ResidenceDevice, Proven: true, Lease: int64(lease),
-		Parts: []loan.Part{{Role: "weights", Digest: loanModel, Length: 4096, Delivery: loan.DeliveryMapping, Backing: &file, Handle: int64(section)},
-			{Role: "weights", Digest: loanModel, Length: 1024, Delivery: loan.DeliveryDevice, Device: &vk, Handle: int64(device), Offset: 1024}}}
+	file := lend2.BackingFile
+	vk := lend2.DeviceHandleVkNt
+	l := &lend2.Loan{ID: "loan-3", Program: "modelhost", Object: loanModel, Residence: lend2.ResidenceDevice, Proven: true, Lease: int64(lease),
+		Parts: []lend2.Part{{Role: "weights", Digest: loanModel, Length: 4096, Delivery: lend2.DeliveryMapping, Backing: &file, Handle: int64(section)},
+			{Role: "weights", Digest: loanModel, Length: 1024, Delivery: lend2.DeliveryDevice, Device: &vk, Handle: int64(device), Offset: 1024}}}
 	lent, err := prepareLoan(l, "weights")
 	if err != nil {
 		t.Fatal(err)

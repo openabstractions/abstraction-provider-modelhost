@@ -19,7 +19,7 @@ import (
 func contextHost(t *testing.T, chosen, active *atomic.Int64, fixture ...string) (*Host, func() (string, string)) {
 	t.Helper()
 	requireEnginePeer(t)
-	entry := profileCatalog(modelwire.CatalogUseCode).Entries[0]
+	entry := profileEntry(t, modelwire.CatalogUseCode)
 	argsFile := filepath.Join(t.TempDir(), "arguments")
 	h := composed(t, newFakeLeases(), func(o *Options) {
 		o.Engine.cache = nil

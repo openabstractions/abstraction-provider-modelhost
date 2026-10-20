@@ -353,7 +353,7 @@ func TestEngineInstallRefusesAnUnpinnedArchive(t *testing.T) {
 		&out, &errs, programfiles.RefuseElevated)
 	// The pin carries an app-local Visual C++ runtime the build
 	// ZIP lacks, so the --archive route refuses before reading it.
-	want := "--archive cannot stage llama.cpp b10825-oa.1: the build ZIP lacks the Microsoft Visual C++"
+	want := "--archive cannot stage llama.cpp b13171-oa.1: the build ZIP lacks the Microsoft Visual C++"
 	if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
 		want = "no reviewed llama.cpp release is pinned"
 	}
@@ -592,8 +592,8 @@ func TestRuntimeDesignationComesFromProviderInstallation(t *testing.T) {
 			t.Fatal(err)
 		}
 		programs, err = runtimeProgramsAt(filepath.Join(dir, "modelhostd.exe"), nil)
-		if err != nil || len(programs) != 2 || programs[1] != identity.CanonicalProgramPath(windowless) {
-			t.Fatalf("windowless runtime = %v, %v", programs, err)
+		if err != nil || len(programs) != 1 || programs[0] != identity.CanonicalProgramPath(installed) {
+			t.Fatalf("the windowless stub is no runtime program: %v, %v", programs, err)
 		}
 	}
 	explicit := filepath.Join(t.TempDir(), "custom-runtime")
