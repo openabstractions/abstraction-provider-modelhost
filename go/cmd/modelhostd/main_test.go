@@ -31,6 +31,7 @@ import (
 func TestServeStartupKeepsUnprovenMissingEngineVisible(t *testing.T) {
 	for _, variant := range []string{"missing-record", "foreign-record"} {
 		t.Run(variant, func(t *testing.T) {
+			skipElevatedInstall(t)
 			parent, state := t.TempDir(), t.TempDir()
 			dir := filepath.Join(parent, "managed")
 			pin := host.EnginePin{Release: "inert", Program: "llama-server.exe"}
@@ -353,9 +354,13 @@ func TestEngineInstallRefusesAnUnpinnedArchive(t *testing.T) {
 		&out, &errs, programfiles.RefuseElevated)
 	// The pin carries an app-local Visual C++ runtime the build
 	// ZIP lacks, so the --archive route refuses before reading it.
-	want := "--archive cannot stage llama.cpp b13171-oa.1: the build ZIP lacks the Microsoft Visual C++"
-	if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
-		want = "no reviewed llama.cpp release is pinned"
+	want := "no reviewed llama.cpp release is pinned"
+	if pin, ok := host.PinnedEngine(runtime.GOOS, runtime.GOARCH); ok {
+		if runtime.GOOS == "windows" && runtime.GOARCH == "amd64" {
+			want = "--archive cannot stage llama.cpp b13171-oa.1: the build ZIP lacks the Microsoft Visual C++"
+		} else {
+			want = "is not the pinned " + pin.Archive
+		}
 	}
 	if status != 1 || !bytes.Contains(errs.Bytes(), []byte(want)) {
 		t.Fatalf("status %d, stderr %q; wanted 1 and %q", status, errs.String(), want)
@@ -368,7 +373,8 @@ func TestEngineInstallRefusesAnUnpinnedArchive(t *testing.T) {
 func TestEnginePinJSONNamesTheSameReviewedFilesAndBundle(t *testing.T) {
 	var out, errs bytes.Buffer
 	status := run([]string{"engine", "pin", "--json"}, &out, &errs, func(string) string { return "" })
-	if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
+	pin, ok := host.PinnedEngine(runtime.GOOS, runtime.GOARCH)
+	if !ok {
 		if status != 1 || !bytes.Contains(errs.Bytes(), []byte("no reviewed llama.cpp release")) {
 			t.Fatalf("unreviewed platform: status %d, stderr %q", status, errs.String())
 		}
@@ -380,10 +386,6 @@ func TestEnginePinJSONNamesTheSameReviewedFilesAndBundle(t *testing.T) {
 	var got host.EnginePinInfo
 	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
 		t.Fatal(err)
-	}
-	pin, ok := host.PinnedEngine("windows", "amd64")
-	if !ok {
-		t.Fatal("no Windows x64 engine pin")
 	}
 	want := pin.Info()
 	if got.Schema != 1 || got.Release != want.Release || got.Program != want.Program ||
@@ -418,9 +420,9 @@ func TestEngineInstallRefusesAnUnpinnedBundle(t *testing.T) {
 	var out, errs bytes.Buffer
 	status := runEngine([]string{"install", "--bundle", bundle, "--dir", dir, "--state", t.TempDir()},
 		&out, &errs, programfiles.RefuseElevated)
-	want := "reduced engine bundle"
-	if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
-		want = "no reviewed llama.cpp release is pinned"
+	want := "no reviewed llama.cpp release is pinned"
+	if _, ok := host.PinnedEngine(runtime.GOOS, runtime.GOARCH); ok {
+		want = "reduced engine bundle"
 	}
 	if status != 1 || !bytes.Contains(errs.Bytes(), []byte(want)) {
 		t.Fatalf("status %d, stderr %q; wanted 1 and %q", status, errs.String(), want)

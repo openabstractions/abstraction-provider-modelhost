@@ -39,7 +39,7 @@ func sizeEnginePackage(t *testing.T, name string, maxRequest uint32) string {
 		t.Fatal(err)
 	}
 	program := filepath.Join(folder, "size-engine.exe")
-	args := []string{"-std=c++17", "-O1", "-Wall", "-Wextra", "-static", "-pthread", "-DKF_FLAG_NO_PACKAGE_REDIRECTION=0x00010000", "-o", program, "testdata/sizeengine/engine.cpp"}
+	args := []string{"-std=c++17", "-O1", "-Wall", "-Wextra", "-static", "-pthread", "-o", program, "testdata/sizeengine/engine.cpp"}
 	for _, dir := range []string{"abstraction-identity/cpp/include", "abstraction-identity/cpp", "abstraction-inference/cpp", "abstraction-job/cpp", "abstraction-rights/cpp"} {
 		args = append(args, "-I", filepath.Join(flat, dir))
 	}
