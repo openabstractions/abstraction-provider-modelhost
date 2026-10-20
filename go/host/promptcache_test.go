@@ -70,6 +70,7 @@ type slotEngine struct {
 	slots    map[int]string
 	found    []string
 	restores int
+	saves    int
 }
 
 func (e *slotEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -87,6 +88,7 @@ func (e *slotEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		path := filepath.Join(e.staging, body.Filename)
 		switch r.URL.Query().Get("action") {
 		case "save":
+			e.saves++
 			err = errors.Join(os.WriteFile(path, []byte(e.slots[slot]), 0o600), os.WriteFile(path+".draft", []byte("draft of "+e.slots[slot]), 0o600))
 		case "restore":
 			var target, draft []byte
@@ -140,7 +142,7 @@ func TestAConversationResumesFromThePersistedPromptCacheAfterARestart(t *testing
 	engine := &slotEngine{slots: map[int]string{}}
 	h, provider, subject, call := chatSlotProvider(t, 1, streamingInProcess{handler: engine})
 	h.warmClient = engineClient(h, nil, streamingInProcess{handler: engine})
-	store := &promptStore{dir: t.TempDir(), wrap: newTestKeyWrap(t), max: DefaultPromptCacheMax}
+	store := &promptStore{dir: t.TempDir(), wrap: newTestKeyWrap(t)}
 	launch := func() *Process {
 		engine.mu.Lock()
 		defer engine.mu.Unlock()
@@ -245,7 +247,7 @@ func TestTurningFasterRepliesOffRemovesThePersistedPromptCache(t *testing.T) {
 	engine := &slotEngine{slots: map[int]string{}, staging: t.TempDir()}
 	h, _, _, call := chatSlotProvider(t, 1, streamingInProcess{handler: engine})
 	h.warmClient = engineClient(h, nil, streamingInProcess{handler: engine})
-	store := &promptStore{dir: t.TempDir(), wrap: newTestKeyWrap(t), max: DefaultPromptCacheMax}
+	store := &promptStore{dir: t.TempDir(), wrap: newTestKeyWrap(t)}
 	h.options.Engine.prompts = store
 	p := &Process{key: "fixture-key", cacheSlots: newCacheSlots(1),
 		prompts: &enginePrompts{store: store, staging: engine.staging, model: "model", engine: "b10825-oa.1", layout: ""}}
@@ -288,7 +290,7 @@ func TestClearRemovesThePersistedPromptCacheOncePerToken(t *testing.T) {
 	engine := &slotEngine{slots: map[int]string{}, staging: t.TempDir()}
 	h, _, _, call := chatSlotProvider(t, 1, streamingInProcess{handler: engine})
 	h.warmClient = engineClient(h, nil, streamingInProcess{handler: engine})
-	store := &promptStore{dir: t.TempDir(), wrap: newTestKeyWrap(t), max: DefaultPromptCacheMax}
+	store := &promptStore{dir: t.TempDir(), wrap: newTestKeyWrap(t)}
 	h.options.Engine.prompts = store
 	p := &Process{key: "fixture-key", cacheSlots: newCacheSlots(1),
 		prompts: &enginePrompts{store: store, staging: engine.staging, model: "model", engine: "b10825-oa.1", layout: ""}}
@@ -354,7 +356,7 @@ func (w *clearingKeyWrap) WrapKey(ctx context.Context, scope string, key, aad []
 // of it: the seal that began before the Clear keeps nothing (batch-2 ruling
 // of 2026-12-05, item 3).
 func TestClearDuringASealKeepsNothingOfIt(t *testing.T) {
-	store := &promptStore{dir: t.TempDir(), max: DefaultPromptCacheMax}
+	store := &promptStore{dir: t.TempDir()}
 	wrap := &clearingKeyWrap{testKeyWrap: newTestKeyWrap(t), store: store, token: "token-1"}
 	store.wrap = wrap
 	slot := filepath.Join(t.TempDir(), "s-0.bin")
@@ -404,7 +406,7 @@ func (w *refusingKeyWrap) UnwrapKey(ctx context.Context, scope string, wrapped, 
 // addendum of 2026-12-05, A2).
 func TestARefusedModelHostKeepsItsPromptCacheInMemoryOnly(t *testing.T) {
 	wrap := &refusingKeyWrap{testKeyWrap: newTestKeyWrap(t)}
-	store := &promptStore{dir: t.TempDir(), wrap: wrap, max: DefaultPromptCacheMax}
+	store := &promptStore{dir: t.TempDir(), wrap: wrap}
 	slot := filepath.Join(t.TempDir(), "s-0.bin")
 	if err := os.WriteFile(slot, []byte("saved slot state"), 0o600); err != nil {
 		t.Fatal(err)
@@ -446,7 +448,7 @@ func TestAnUnpinnedModelWithHashedEvidenceKeepsThePersistedPromptCache(t *testin
 	model := Model{Name: "qwen3.6-35b-a3b", Store: "oa-chat-fixture", Object: "sha256:" + strings.Repeat("d", 64)}
 	object := Object{Store: model.Store, ID: model.Object, Locator: "model.gguf", Size: 42}
 	proof := content.Object{Locator: object.Locator, Size: object.Size, Modified: "2026-12-06T00:00:00Z", Digest: "sha256:" + digest, Evidence: content.EvidenceHashed}
-	store := &promptStore{dir: t.TempDir(), wrap: newTestKeyWrap(t), max: DefaultPromptCacheMax}
+	store := &promptStore{dir: t.TempDir(), wrap: newTestKeyWrap(t)}
 	h := &Host{options: Options{Engine: Engine{prompts: store}, Source: defaultProofSource{proof: proof, current: true}}}
 	engine := h.modelEngine(model, object)
 	if engine.modelPin != nil {

@@ -36,14 +36,13 @@ func waitIdleSweeps(t *testing.T, h *Host, name string, loaded bool) bool {
 	return true
 }
 
-// familyHost is a host whose one model is the curated Qwen3.6 35B, whose
-// engine profile names a 30-minute idle time, on clock.
+// familyHost is a host whose one model is the curated Qwen3.6 35B, on clock.
 func familyHost(t *testing.T, leases *fakeLeases, clock *idleClock) *Host {
 	t.Helper()
 	requireEnginePeer(t)
 	entry := profileEntry(t, modelwire.CatalogUseCode)
-	if entry.Family != contextFamily || engineProfiles[contextFamily].IdleMinutes != 30 {
-		t.Fatalf("curated entry %s, profile idle %d minutes", entry.Family, engineProfiles[contextFamily].IdleMinutes)
+	if entry.Family != contextFamily {
+		t.Fatalf("curated entry %s", entry.Family)
 	}
 	return composed(t, leases, func(o *Options) {
 		clock.adjust(o)
@@ -57,50 +56,26 @@ func familyHost(t *testing.T, leases *fakeLeases, clock *idleClock) *Host {
 	})
 }
 
-// MODELHOST-H8: a family whose engine profile names 30 minutes stays loaded
-// past the declared 5 minutes and unloads after its own 30.
-func TestFamilyIdleTimeComesFromItsEngineProfile(t *testing.T) {
-	leases := newFakeLeases()
-	clock := &idleClock{}
-	h := familyHost(t, leases, clock)
-	if _, err := h.Ensure(context.Background(), "tiny:1b"); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go h.Run(ctx)
-	clock.advance(6 * time.Minute)
-	if !waitIdleSweeps(t, h, "tiny:1b", true) {
-		t.Fatal("the 30-minute family unloaded at 6 minutes")
-	}
-	clock.advance(25 * time.Minute)
-	if waitIdleSweeps(t, h, "tiny:1b", true) {
-		t.Fatal("the 30-minute family stayed loaded at 31 minutes")
-	}
-	if _, released, _ := leases.counts(); len(released) != 1 {
-		t.Fatalf("released %v, want the resident's lease", released)
-	}
-}
-
-// A family without an idle time in its profile unloads after --idle.
-func TestFamilyWithoutAnIdleTimeUsesTheDeclaredIdle(t *testing.T) {
+// A resident has no idle deadline, curated family or not.
+func TestChatHasNoIdleDeadline(t *testing.T) {
 	requireEnginePeer(t)
-	leases := newFakeLeases()
-	clock := &idleClock{}
-	h := composed(t, leases, clock.adjust)
-	if _, err := h.Ensure(context.Background(), "tiny:1b"); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go h.Run(ctx)
-	clock.advance(4 * time.Minute)
-	if !waitIdleSweeps(t, h, "tiny:1b", true) {
-		t.Fatal("unloaded before the declared idle time")
-	}
-	clock.advance(2 * time.Minute)
-	if waitIdleSweeps(t, h, "tiny:1b", true) {
-		t.Fatal("a family without a profile idle time stayed loaded past --idle")
+	for _, profile := range []bool{false, true} {
+		leases := newFakeLeases()
+		clock := &idleClock{}
+		var h *Host
+		if profile {
+			h = familyHost(t, leases, clock)
+		} else {
+			h = composed(t, leases, clock.adjust)
+		}
+		if _, err := h.Ensure(t.Context(), "tiny:1b"); err != nil {
+			t.Fatal(err)
+		}
+		go h.Run(t.Context())
+		clock.advance(24 * time.Hour)
+		if !waitIdleSweeps(t, h, "tiny:1b", true) || !h.resources.Loaded()[0].UnloadAt.IsZero() {
+			t.Fatalf("profile=%t: idle eviction or deadline", profile)
+		}
 	}
 }
 

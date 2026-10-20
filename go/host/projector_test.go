@@ -135,12 +135,8 @@ func TestChatModelFactsReadTheModelsFiles(t *testing.T) {
 		t.Fatal("a model no store holds has facts")
 	}
 	f, ok := facts["vision:4b"]
-	if !ok || !f.Image || !f.Audio || f.Tools == nil || !*f.Tools || f.Reasoning == nil {
+	if !ok || !f.Image || !f.Audio || f.Tools == nil || !*f.Tools || !f.Thinking {
 		t.Fatalf("facts %+v", f)
-	}
-	want := engineProfiles["default"]
-	if f.Reasoning.Default != want.DefaultReasoningEffort || f.Reasoning.Budgets["low"] != want.ReasoningBudgets["low"] || f.Reasoning.Budgets["high"] != want.ReasoningBudgets["high"] {
-		t.Fatalf("reasoning %+v, want the default profile", f.Reasoning)
 	}
 	var _ bridge.Projectors = src.(*bridge.LocalStores)
 }

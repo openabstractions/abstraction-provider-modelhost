@@ -22,17 +22,9 @@ type ModelFacts struct {
 	// Tools is whether the model's chat template formats tool calls; nil
 	// when the file states no template.
 	Tools *bool
-	// Reasoning is the family's reasoning profile, for a model whose chat
-	// template has a thinking section; nil otherwise.
-	Reasoning *ReasoningProfile
-}
-
-// ReasoningProfile is how a thinking family reasons on llama.cpp: the
-// reasoning budget in tokens of each effort word (low, medium, high) and the
-// effort a request that names none gets (reserveAnswer).
-type ReasoningProfile struct {
-	Budgets map[string]int
-	Default string
+	// Thinking is whether the model's chat template has a thinking
+	// section: a switch, on unless a request turns it off.
+	Thinking bool
 }
 
 // factsRefresh is how old the cached facts may be before a read starts a
@@ -151,7 +143,7 @@ func (h *Host) closeFacts() {
 func (h *Host) factsFor(model Model, object Object, projector Object, hasProjector bool) ModelFacts {
 	var f ModelFacts
 	template := ""
-	if read, err := gguf.ReadFacts(object.Path); err == nil && read.ChatTemplate != "" {
+	if read, err := h.headerFacts(object.Path); err == nil && read.ChatTemplate != "" {
 		template = read.ChatTemplate
 		tools := toolTemplate(template)
 		f.Tools = &tools
@@ -170,14 +162,7 @@ func (h *Host) factsFor(model Model, object Object, projector Object, hasProject
 			}
 		}
 	}
-	family := "default"
-	if entry, ok := h.curatedEntry(model, object); ok {
-		family = entry.Family
-	}
-	reserve := profileCache(family, nil, 0).answerReserve
-	if thinkingTemplate(template) && reserve.tokens > 0 && reserve.budgets[reserve.effort] > 0 {
-		f.Reasoning = &ReasoningProfile{Budgets: maps.Clone(reserve.budgets), Default: reserve.effort}
-	}
+	f.Thinking = thinkingTemplate(template)
 	return f
 }
 

@@ -178,7 +178,7 @@ func TestChat3ImageReachesTheEngineAndCapabilitiesReachTheRouter(t *testing.T) {
 	if caps == nil || !slices.Equal(caps.Input, []string{"text", "image"}) || !slices.Equal(caps.Output, []string{"text"}) || caps.Tools == nil || !*caps.Tools {
 		t.Fatalf("alias capabilities %+v", caps)
 	}
-	if r := caps.Reasoning; r == nil || !r.Budget || len(r.Efforts) != 4 || r.DefaultEffort == nil || *r.DefaultEffort != "medium" ||
+	if r := caps.Reasoning; r == nil || !r.Budget || !slices.Equal(r.Efforts, []router.ReasoningEffort{"none", "on"}) || r.DefaultEffort == nil || *r.DefaultEffort != "on" ||
 		!slices.Equal(caps.Extensions, []string{"sampling/frequency_penalty", "sampling/presence_penalty", "sampling/seed", "sampling/top_p", router.ExtensionLlamaCppEnableThinking, router.ExtensionLlamaCppReasoningBudget}) {
 		t.Fatalf("alias reasoning %+v extensions %v", caps.Reasoning, caps.Extensions)
 	}

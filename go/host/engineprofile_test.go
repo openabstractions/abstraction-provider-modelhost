@@ -41,20 +41,21 @@ func familyEntry(t testing.TB, use modelwire.CatalogUse, family string) modelwir
 }
 
 // The production profile keeps the model's trained context in non-unified
-// resident slots; with the machine's memory unknown that is one slot. Transport, placement and MTP stay under the existing launch owner.
+// resident slots; with the machine's memory unknown that is one slot. A file
+// with no draft layer and no per-layer table starts with neither setting.
 func TestEngineProfileProductionArgumentsGolden(t *testing.T) {
-	testEngineProfileArgumentsGolden(t, contextFamily, true)
+	testEngineProfileArgumentsGolden(t, contextFamily, true, 0)
 }
 
-// Qwen4 35B, the default, starts like Qwen3.6 with its per-layer table read
-// on demand.
+// Qwen4 35B, the default, starts like Qwen3.6; its file's draft layer gives
+// MTP drafting and its per-layer table is read on demand.
 func TestEngineProfileQwen4ArgumentsGolden(t *testing.T) {
-	testEngineProfileArgumentsGolden(t, "qwen4-35b-a3b", true)
+	testEngineProfileArgumentsGolden(t, "qwen4-35b-a3b", true, partsTable|partsDraft)
 }
 
 // A profile without resident slots keeps the engine's automatic slots.
 func TestEngineProfileAutomaticSlotsArgumentsGolden(t *testing.T) {
-	testEngineProfileArgumentsGolden(t, contextFamily, false)
+	testEngineProfileArgumentsGolden(t, contextFamily, false, partsDraft)
 }
 
 func TestEngineProfileProductionKeepsTwoResidentSlots(t *testing.T) {
@@ -139,7 +140,8 @@ func disableResidentFixture(t *testing.T) {
 	t.Cleanup(func() { engineProfiles[family] = original })
 }
 
-func testEngineProfileArgumentsGolden(t *testing.T, family string, resident bool) {
+// parts is the model file's content as partsBytes writes it.
+func testEngineProfileArgumentsGolden(t *testing.T, family string, resident bool, parts int) {
 	requireEnginePeer(t)
 	if !resident {
 		disableResidentFixture(t)
@@ -153,6 +155,9 @@ func testEngineProfileArgumentsGolden(t *testing.T, family string, resident bool
 		object := original.objects["fake/tiny"]
 		object.Size = entry.DownloadBytes
 		original.objects["fake/tiny"] = object
+		if err := os.WriteFile(object.Path, partsBytes(parts), 0o644); err != nil {
+			t.Fatal(err)
+		}
 		o.Source = defaultProofSource{Source: original, current: true, proof: content.Object{Locator: object.Locator, Size: object.Size, Modified: "current", Digest: entry.Digest, Evidence: content.EvidenceHashed}}
 	})
 	if _, err := h.Ensure(context.Background(), "tiny:1b"); err != nil {
@@ -179,8 +184,10 @@ func testEngineProfileArgumentsGolden(t *testing.T, family string, resident bool
 		want = append(want, "--parallel", "1")
 		checkpoints = "7"
 	}
-	want = append(want, "--spec-type", "draft-mtp", "--spec-draft-n-max", "3")
-	if family == "qwen4-35b-a3b" {
+	if parts&partsDraft != 0 {
+		want = append(want, "--spec-type", "draft-mtp", "--spec-draft-n-max", "3")
+	}
+	if parts&partsTable != 0 {
 		want = append(want, "--lazy-mode", "on")
 	}
 	want = append(want, "--cache-ram", "1536", "--ctx-checkpoints", checkpoints)

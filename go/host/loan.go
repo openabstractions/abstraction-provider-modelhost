@@ -1,6 +1,8 @@
 package host
 
 import (
+	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -133,7 +135,24 @@ func (e Engine) borrow(model, alias, lease string) (*engineLoan, error) {
 		_, size := utf8.DecodeLastRuneInString(launch)
 		launch = launch[:len(launch)-size]
 	}
-	result, err := e.Borrowing.Lend("", model, launch, []lend2.Delivery{lend2.DeliveryMapping, lend2.DeliveryDevice},
+	lender := e.Borrowing
+	if dated, ok := lender.(interface {
+		WithContext(context.Context) *lend2.LendingClient
+	}); ok && e.loadCtx != nil {
+		// The borrow waits for the lender's fill as long as the load's
+		// caller waits; a load with no deadline of its own waits as long as
+		// it waits for its engine. A caller who stops waiting ends the
+		// call, and the lender stops a fill nobody waits for, so the engine
+		// and the lender never both read the model file.
+		ctx := e.loadCtx
+		if _, ok := ctx.Deadline(); !ok {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, cmp.Or(e.Ready, DefaultReady))
+			defer cancel()
+		}
+		lender = dated.WithContext(ctx)
+	}
+	result, err := lender.Lend("", model, launch, []lend2.Delivery{lend2.DeliveryMapping, lend2.DeliveryDevice},
 		[]lend2.DeviceHandle{lend2.DeviceHandleVkNt}, lease)
 	if err != nil {
 		return nil, fmt.Errorf("modelhost: borrow %s: %w", model, err)

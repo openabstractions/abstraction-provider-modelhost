@@ -12,6 +12,7 @@ import (
 
 	"github.com/openabstractions/abstraction-facade/go/programfiles"
 	"github.com/openabstractions/abstraction-provider-kit/go/modelplace"
+	"github.com/openabstractions/abstraction-storage-over-local-stores/go/gguf"
 
 	modelwire "github.com/openabstractions/abstraction-model/go/abstraction/model/api"
 	modelservice "github.com/openabstractions/abstraction-model/go/service"
@@ -31,9 +32,8 @@ func (h *Host) modelEngine(model Model, object Object) Engine {
 // modelEngines is model's launch for object, then the smaller launches the
 // same curated model can run instead, largest first: the planned context in
 // fewer resident slots, down to one. The holder loads the largest that fits
-// what is free (resource RES-L9). The context per conversation never drops:
-// that is the person's choice (architect ruling BB of 2026-12-03, section
-// 2). A model without a context plan has one launch.
+// what is free. The context per conversation never drops:
+// that is the person's choice. A model without a context plan has one launch.
 func (h *Host) modelEngines(model Model, object Object) []Engine {
 	engine := h.options.Engine
 	engine.Arguments = slices.Clone(engine.Arguments)
@@ -64,14 +64,15 @@ func (h *Host) modelEngines(model Model, object Object) []Engine {
 		return []Engine{engine}
 	}
 	plan := h.contextPlan(entry, profiled)
-	engines := []Engine{planEngine(engine, entry, plan, profiled)}
+	parts := h.fileParts(object.Path)
+	engines := []Engine{planEngine(engine, entry, parts, plan, profiled)}
 	// The plan with the smaller RAM prompt cache comes before fewer slots,
 	// and every smaller plan keeps that cache.
 	if lower, ok := smallerCache(engines[0], entry.Family, profiled); ok {
 		engines = append(engines, lower)
 	}
 	for _, smaller := range smallerPlans(entry.Family, plan) {
-		e := planEngine(engine, entry, smaller, profiled)
+		e := planEngine(engine, entry, parts, smaller, profiled)
 		if lower, ok := smallerCache(e, entry.Family, profiled); ok {
 			e = lower
 		}
@@ -123,8 +124,8 @@ func (h *Host) contentProof(model Model, object Object) (content.Object, bool) {
 
 // planEngine is engine launched at plan: its context arguments, its cache
 // profile for the plan's slots and the plan it records.
-func planEngine(engine Engine, entry modelwire.FitEntry, plan enginePlan, profiled bool) Engine {
-	engine.Arguments = planArguments(slices.Clone(engine.Arguments), entry, plan)
+func planEngine(engine Engine, entry modelwire.FitEntry, parts gguf.Facts, plan enginePlan, profiled bool) Engine {
+	engine.Arguments = planArguments(slices.Clone(engine.Arguments), entry, parts, plan)
 	if plan.family != "" {
 		engine.contextLoad = &plan
 	}
@@ -191,7 +192,7 @@ type enginePlan struct {
 }
 
 // contextPlan resolves entry's plan when its engine profile declares how the
-// engine splits context across slots (decision D, 2026-11-08): the model
+// engine splits context across slots: the model
 // owner's PlanContext from this machine's memory and the person's chosen
 // size. A private recipe or a profile without slot_context keeps the use's
 // context in the engine's automatic slots.
@@ -235,17 +236,18 @@ func engineWindow(family string, plan enginePlan) (int64, bool) {
 	return plan.context * int64(plan.slots), true
 }
 
-func curatedModelArguments(configured []string, entry modelwire.FitEntry) []string {
+func curatedModelArguments(configured []string, entry modelwire.FitEntry, parts gguf.Facts) []string {
 	h := &Host{}
-	return planArguments(configured, entry, h.contextPlan(entry, true))
+	return planArguments(configured, entry, parts, h.contextPlan(entry, true))
 }
 
 // planArguments maps plan onto llama.cpp's --ctx-size and --parallel. An
 // operator's explicit --parallel, --ctx-size or --kv-unified that disagrees
 // with the plan keeps the operator's whole choice and drops the resident
 // slots; without their own --ctx-size each conversation still gets the
-// plan's context.
-func planArguments(configured []string, entry modelwire.FitEntry, plan enginePlan) []string {
+// plan's context. The table and draft settings follow parts, what the
+// model's own file holds.
+func planArguments(configured []string, entry modelwire.FitEntry, parts gguf.Facts, plan enginePlan) []string {
 	args, err := EngineArguments(configured)
 	if err != nil {
 		return slices.Clone(configured)
@@ -285,34 +287,27 @@ func planArguments(configured []string, entry modelwire.FitEntry, plan enginePla
 	if resident && !flags["--parallel"] {
 		args = append(args, "--parallel", strconv.Itoa(plan.slots))
 	}
-	// Provider-owned optimization for the catalogue's reviewed MTP weights
-	// (first-run DECISION section 2, measured 2026-10-06; Qwen4's three
-	// draft tokens from the Hugging Face Qwen4 post). No store supplies
-	// flags. An explicit speculation mode keeps its entire operator choice.
-	if slices.Contains(mtpFamilies, entry.Family) && !flags["--spec-type"] {
+	// Provider-owned optimization for a curated file with its own MTP draft
+	// layer. The file's
+	// header decides: a fine-tune of the same family may ship without the
+	// layer. No store supplies flags. An explicit speculation mode keeps its
+	// entire operator choice.
+	if parts.DraftLayers > 0 && !flags["--spec-type"] {
 		args = append(args, "--spec-type", "draft-mtp")
 		if !flags["--spec-draft-n-max"] {
 			args = append(args, "--spec-draft-n-max", "3")
 		}
 	}
-	// Qwen4's per-layer n-gram table (20.5B values) is read row by row from
-	// the model's mapping. llama.cpp's automatic mode keeps it resident
-	// under --load-mode none on a device without mmap support, such as the
-	// Radeon 8060S. Unmeasured on b13122 until the coordinator's build. An
-	// operator's own --lazy-mode keeps their choice.
-	if slices.Contains(lazyTableFamilies, entry.Family) && !flags["--lazy-mode"] {
+	// A per-layer token table (Qwen4's n-gram table, 20.5B values) is read
+	// row by row from the model's mapping. llama.cpp's automatic mode keeps
+	// it resident under --load-mode none on a device without mmap support,
+	// such as the Radeon 8060S. An operator's own --lazy-mode keeps their
+	// choice.
+	if parts.RowTable && !flags["--lazy-mode"] {
 		args = append(args, "--lazy-mode", "on")
 	}
 	return args
 }
-
-// mtpFamilies are the catalogue families whose reviewed file carries its own
-// MTP draft layer.
-var mtpFamilies = []string{"qwen3.6-35b-a3b", "qwen4-35b-a3b"}
-
-// lazyTableFamilies are the catalogue families with a per-layer table that
-// llama.cpp reads on demand (--lazy-mode).
-var lazyTableFamilies = []string{"qwen4-35b-a3b"}
 
 // residentPlanSlots is plan's slots when the final arguments carry exactly
 // its --parallel and --ctx-size pair without unified KV, and zero otherwise.

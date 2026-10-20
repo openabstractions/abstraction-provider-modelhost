@@ -142,15 +142,10 @@ func Capabilities(f host.ModelFacts) (*router.ModelCapabilities, *router.Reasoni
 	// llama-server takes every sampling extension its OpenAI-compatible wire
 	// maps, for every model.
 	caps.Extensions = slices.Clone(samplingExtensions)
-	if f.Reasoning == nil {
+	if !f.Thinking {
 		return caps, nil
 	}
-	control := &router.ReasoningControl{Kind: router.ReasoningLlamaCpp, Budgets: map[string]int64{}, Default: f.Reasoning.Default}
-	for _, effort := range []string{"low", "medium", "high"} {
-		if budget := f.Reasoning.Budgets[effort]; budget > 0 {
-			control.Budgets[effort] = int64(budget)
-		}
-	}
+	control := &router.ReasoningControl{Kind: router.ReasoningLlamaCpp, Default: "on"}
 	caps.Reasoning = control.Support()
 	caps.Extensions = append(caps.Extensions, router.ExtensionLlamaCppEnableThinking, router.ExtensionLlamaCppReasoningBudget)
 	return caps, control

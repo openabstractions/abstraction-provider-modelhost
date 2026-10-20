@@ -251,6 +251,9 @@ type fakeLeases struct {
 	grants   []int64
 
 	pending chan res.YieldRequest
+	// onBind, when set, hears each BindProcess: an engine process started
+	// under a lease.
+	onBind func(lease string)
 }
 
 func newFakeLeases() *fakeLeases {
@@ -262,6 +265,9 @@ func (f *fakeLeases) BindProcess(lease string, pid int) (res.ProcessBindResult, 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.bindings[lease] = pid
+	if f.onBind != nil {
+		f.onBind(lease)
+	}
 	return res.ProcessBindResult{Outcome: f.bindOutcome}, nil
 }
 

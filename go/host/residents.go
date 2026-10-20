@@ -8,10 +8,9 @@ import (
 
 // ResidentModels details each loaded model for the router's resident view
 // (router.thrift ResidentModel): the card its lease holds, the lease's bytes,
-// its last use, and when the idle check unloads it, which is the last use
-// plus the model's own idle time (MODELHOST-H8). A lease on system memory
-// names no card. Each model's row says what loaded it: OA, or the engine
-// with the reason (ruling BB section 5).
+// its last use and any scheduled unload. A chat has no idle deadline. A
+// lease on system memory names no card. Each model's row says what loaded
+// it: OA, or the engine with the reason.
 func (h *Host) ResidentModels() []router.ResidentModel {
 	loaded := h.resources.Loaded()
 	out := make([]router.ResidentModel, 0, len(loaded))

@@ -115,18 +115,18 @@ type Options struct {
 	KeyWrap KeyWrapper
 	// PromptCache is the account's private, no-backup folder of persisted
 	// prompt cache envelopes, and PromptCacheMax its bound in bytes
-	// (ruling 14's prompt_cache_max_use; zero is DefaultPromptCacheMax).
+	// (prompt_cache_max_use; zero sets none, and the free space of its
+	// volume bounds it either way).
 	// Both PromptCache and KeyWrap keep a persisted prompt cache.
 	PromptCache    string
 	PromptCacheMax int64
 }
 
-// DefaultPromptCacheMax is ruling 14's default prompt_cache_max_use.
-const DefaultPromptCacheMax = 4 << 30
-
 const DefaultResource = "card:0"
 const (
-	DefaultIdle  = 5 * time.Minute
+	// DefaultIdle is no idle deadline: a resident stays until something
+	// needs its memory.
+	DefaultIdle  = time.Duration(0)
 	DefaultRenew = 8 * time.Second
 	DefaultWait  = 60 * time.Second
 )
@@ -161,8 +161,6 @@ type Host struct {
 	// choice changed while loaded, and the fit fallback's limits
 	// (contextreload.go).
 	context contextState
-	// idle holds each loaded model's own idle time (idle.go).
-	idle idleState
 	// warm holds, per engine, whether a request used it since it started
 	// and the one preload in flight (MODELHOST-W1..W3); warmClient reaches
 	// the engines for the preload.
@@ -178,6 +176,8 @@ type Host struct {
 	userIdle func() time.Duration
 	// facts caches each chat model's capabilities (facts.go).
 	facts factsState
+	// headers keeps each model file's header facts (modelparts.go).
+	headers headerState
 }
 
 // engineHost is the host of name's base URL. It names no network address:
@@ -269,9 +269,6 @@ func newHost(options Options, diagnostics func(string) (slog.Handler, func())) (
 	}
 	if options.Resource == "" {
 		options.Resource = DefaultResource
-	}
-	if options.Idle <= 0 {
-		options.Idle = DefaultIdle
 	}
 	if options.Renew <= 0 {
 		options.Renew = DefaultRenew
@@ -387,13 +384,14 @@ func newHost(options Options, diagnostics func(string) (slog.Handler, func())) (
 		// the app that asked is not known here and the label is the model
 		// alone.
 		Label: func(name string) string { return name },
-		// A resident's idle time is its family's engine-profile value, else
-		// the declared --idle (MODELHOST-H8).
-		IdleFor: func(name string) time.Duration {
-			if h == nil {
-				return 0
+		// A resident stays until something needs its memory; an operator's
+		// explicit --idle sets a deadline.
+		KeepLoaded: true,
+		// Every stop records its cause and the bytes it frees.
+		OnStop: func(name, cause string, amount int64) {
+			if h != nil && h.loadLogger != nil {
+				h.loadLogger.Info("model engine stops", "model", name, "cause", cause, "bytes", amount)
 			}
-			return h.residentIdle(name)
 		},
 		// The video engine is in use while video work is queued or running
 		// (video addendum condition 6); a chat model while the inference
@@ -427,11 +425,11 @@ func newHost(options Options, diagnostics func(string) (slog.Handler, func())) (
 	}()
 	h.warmClient = EngineClient(h, options.OnError)
 	if options.KeyWrap != nil && options.PromptCache != "" {
-		max := options.PromptCacheMax
-		if max <= 0 {
-			max = DefaultPromptCacheMax
+		h.options.Engine.prompts = &promptStore{dir: options.PromptCache, wrap: options.KeyWrap, max: options.PromptCacheMax, logger: h.loadLogger}
+		if h.options.Engine.Pin.Release != "" {
+			e := &h.options.Engine
+			e.prompts.sweep(e.promptEngine(), installedEngines(e.Record, e.Pin.Program))
 		}
-		h.options.Engine.prompts = &promptStore{dir: options.PromptCache, wrap: options.KeyWrap, max: max}
 	}
 	if options.GPU != nil {
 		// A reset stops every engine through the holder (resource RES-G2).
@@ -582,7 +580,6 @@ func (h *Host) component(ctx context.Context, name string, model Model, amount, 
 		// A load that does not start records the largest plan, so a fit
 		// fallback after it lowers from there.
 		h.recordContextLoad(name, engines[0].contextLoad)
-		h.recordIdle(name, engines[0].cacheRecipe().idle)
 		*charged = loads[0].Amount
 		main := loads[0]
 		main.Smaller = loads[1:]
@@ -605,6 +602,7 @@ func (h *Host) engineLoad(ctx context.Context, name string, engine Engine, objec
 		// The lease the holder granted this load is the engine's resource
 		// lease, which its borrow names (STO-N8).
 		grant.lease = h.notes.lease(name)
+		engine.loadCtx = ctx
 		process, err := engine.start(object.Path, object.ID, name, grant)
 		if err != nil {
 			return nil, err
@@ -616,7 +614,6 @@ func (h *Host) engineLoad(ctx context.Context, name string, engine Engine, objec
 		}
 		recipe := engine.cacheRecipe()
 		process.requestSettings = recipe.requestSettings
-		process.answerReserve = recipe.answerReserve
 		if recipe.pinsSlots() {
 			process.cacheSlots = newCacheSlots(max(recipe.slots, recipe.residentSlots))
 		}
@@ -735,6 +732,15 @@ func (h *Host) mapFailure(name string, amount int64, err error) error {
 }
 
 func (h *Host) Unload(name, why string) { h.resources.Unload(name, why) }
+
+// YieldToSystem stops every resident engine no call runs on or waits for,
+// each saving its conversations first, for a need of the system's own: the
+// operating system's memory-pressure or power-saving notice. An engine in
+// use stops when its calls end, if still reports the need standing then.
+func (h *Host) YieldToSystem(cause string, still func() bool) []string {
+	return h.resources.YieldIdleWhile(cause, still)
+}
+
 func (h *Host) Run(ctx context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})

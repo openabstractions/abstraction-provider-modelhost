@@ -117,7 +117,6 @@ func (g mediaGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	var release func(bool)
 	prefill := false
-	cut := ""
 	if h, ok := g.engines.(*Host); ok && req.Method == http.MethodPost && req.URL != nil {
 		checked := raw
 		raw, release, err = h.prepareCacheRequest(req.Context(), req.URL.Host, req.URL.Path, raw)
@@ -131,9 +130,6 @@ func (g mediaGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		if err != nil {
 			return nil, err
-		}
-		if req.URL.Path == "/v1/chat/completions" {
-			cut = cutReasoningMessage(raw)
 		}
 		if req.URL.Path == "/v1/chat/completions" && req.Context().Value(warmRequest{}) == nil {
 			raw, prefill, err = requestPrefillProgress(raw)
@@ -180,9 +176,6 @@ func (g mediaGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 		response.Body = &prefillProgressBody{ReadCloser: response.Body, report: func(processed, total int64) bool {
 			return inference.ReportExecutionPrefill(req.Context(), processed, total)
 		}}
-	}
-	if err == nil && response != nil && response.StatusCode == http.StatusOK && cut != "" {
-		response.Body = newReasoningCutBody(response.Body, cut)
 	}
 	return response, err
 }

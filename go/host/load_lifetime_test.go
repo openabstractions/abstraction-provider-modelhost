@@ -234,8 +234,21 @@ func TestSharedLoadReportsStructuredStartAndOutcome(t *testing.T) {
 				t.Fatal(err)
 			}
 			h.loadWG.Wait()
-			if len(sink.records) != 2 {
+			var loads, stops []logwire.Record
+			for _, r := range sink.records {
+				switch r.Msg {
+				case "model load":
+					loads = append(loads, r)
+				case "model engine stops":
+					stops = append(stops, r)
+				}
+			}
+			if len(loads) != 2 {
 				t.Fatalf("records %v", sink.records)
+			}
+			// The failed load's stop records its cause and bytes.
+			if fail && (len(stops) != 1 || stops[0].Attrs["cause"] != "readiness failed" || stops[0].Attrs["bytes"] == "") {
+				t.Fatalf("stop records %v", stops)
 			}
 			outcome, word := "ready", "ready"
 			if fail {
@@ -243,7 +256,7 @@ func TestSharedLoadReportsStructuredStartAndOutcome(t *testing.T) {
 				word = EngineDoesNotFit
 			}
 			for i, phase := range []string{"start", outcome} {
-				r := sink.records[i]
+				r := loads[i]
 				if r.Attrs["family"] != "tiny:1b" || r.Attrs["phase"] != phase || r.Attrs["duration_ms"] == "" {
 					t.Fatalf("record %+v", r)
 				}
@@ -361,10 +374,26 @@ func TestSharedLoadSpeculativeAndNormalWaitersShareOneEngine(t *testing.T) {
 func TestSharedLoadShutdownJoinsAndReleases(t *testing.T) {
 	requireEnginePeer(t)
 	leases := newFakeLeases()
+	// The engine process is running under its lease before the caller
+	// stops waiting, however long the start takes on a loaded machine.
+	bound := make(chan struct{}, 1)
+	leases.onBind = func(string) {
+		select {
+		case bound <- struct{}{}:
+		default:
+		}
+	}
 	h := composed(t, leases, func(o *Options) { o.Engine.fixture = []string{"--fake-load", "30s"} })
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if _, err := h.Ensure(ctx, "tiny:1b"); WordOf(err) != "engine:loading" {
+	waited := make(chan error, 1)
+	go func() {
+		_, err := h.Ensure(ctx, "tiny:1b")
+		waited <- err
+	}()
+	<-bound
+	cancel()
+	if err := <-waited; WordOf(err) != "engine:loading" {
 		t.Fatal(err)
 	}
 	h.Close()

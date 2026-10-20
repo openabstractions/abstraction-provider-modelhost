@@ -67,16 +67,10 @@ func runChat3Turn(t *testing.T, mediator *inference.Provider, subject inference.
 	return turn
 }
 
-// Architect ruling 2026-11-12, reasoning effort: a thinking llama.cpp model
-// behind modelhost asked for effort none answers with no reasoning; asked
-// for low it thinks within its catalogue budget (the engine profile's 1024
-// tokens), the budget message ends the thinking, and it answers; a named
-// budget wins over the effort. The runtime relays chat@3 to the leaf, the
-// leaf maps the option onto reasoning_effort and reasoning_budget_tokens,
-// modelhost's reserveAnswer turns those into the engine's controls, and
-// reasoning_applied reports what ran. A required native extension the model
-// takes is admitted and sent, and one it does not take refuses naming it.
-func TestChat3ReasoningEffortReachesALlamaCppModel(t *testing.T) {
+// reasoningMediator is the runtime's chat@3 service over a modelhost leaf
+// that serves the stand-in thinking engine as vision:4b.
+func reasoningMediator(t *testing.T) (*inference.Provider, inference.Subject) {
+	t.Helper()
 	if err := identity.CanEver(listen.Program); err != nil || runtime.GOOS != "windows" {
 		t.Skip("native engine peer proof requires Windows")
 	}
@@ -104,10 +98,63 @@ func TestChat3ReasoningEffortReachesALlamaCppModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { mediator.Close() })
-	subject := inference.Subject{Account: account, Program: program}
+	return mediator, inference.Subject{Account: account, Program: program}
+}
+
+// thinkingQuestion is a question the stand-in engine thinks about at its own
+// depth, 5000 tokens, when no request turns thinking off.
+func thinkingQuestion(maxOutput int64, reasoning *wire.ChatReasoning) wire.ChatContent {
+	return wire.ChatContent{Messages: []wire.ChatMessage{{Role: wire.RoleUser, Parts: []wire.ChatInputPart{{Kind: wire.PartKindText, Text: "FAKE_THINK What is the capital of France?"}}}},
+		Options: &wire.ChatOptions{MaxOutput: maxOutput, Reasoning: reasoning}, Guarantees: []wire.ChatGuarantee{wire.ChatGuaranteeLocalOnly}}
+}
+
+// A request that names no level reaches the engine with no reasoning
+// parameter, no budget and no closing message: the model thinks at its own
+// depth, past 4,096 tokens, and answers. The answer reports level on and no
+// effort, as chat@3 publishes no effort word for on.
+func TestNoLevelNamedSendsNoBudget(t *testing.T) {
+	mediator, subject := reasoningMediator(t)
+	turn := runChat3Turn(t, mediator, subject, "no-level", thinkingQuestion(0, nil))
+	if turn.end.Outcome != wire.ChatResultOutcomeCompleted || turn.text != "Paris" {
+		t.Fatalf("no level: %s/%s text %q", turn.end.Outcome, turn.end.Cause, turn.text)
+	}
+	if thought := strings.Count(turn.reasoning, "think "); thought != 5000 || strings.TrimSpace(strings.ReplaceAll(turn.reasoning, "think ", "")) != "" {
+		t.Fatalf("no level thought %d tokens, reasoning beyond them %q", thought, strings.ReplaceAll(turn.reasoning, "think ", ""))
+	}
+	if a := turn.end.ReasoningApplied; a == nil || a.Level == nil || *a.Level != wire.ChatReasoningLevelOn || a.Effort != nil {
+		t.Fatalf("no level applied %+v", turn.end.ReasoningApplied)
+	}
+}
+
+// The caller's output limit is the caller's. A reply that reaches it while
+// it thinks completes with finish_reason length, its reasoning and usage,
+// and no text; it is not asked again without thinking.
+func TestThinkingThatReachesTheLimitCompletesWithLength(t *testing.T) {
+	mediator, subject := reasoningMediator(t)
+	turn := runChat3Turn(t, mediator, subject, "limit", thinkingQuestion(1000, nil))
+	if turn.end.Outcome != wire.ChatResultOutcomeCompleted || turn.end.FinishReason == nil || *turn.end.FinishReason != wire.FinishReasonLength {
+		t.Fatalf("limit: %s/%s finish %v", turn.end.Outcome, turn.end.Cause, turn.end.FinishReason)
+	}
+	if thought := strings.Count(turn.reasoning, "think "); thought != 1000 || turn.text != "" {
+		t.Fatalf("limit thought %d tokens, text %q", thought, turn.text)
+	}
+	if u := turn.end.Usage.Output; u == nil || *u != 1000 {
+		t.Fatalf("limit usage %+v", turn.end.Usage)
+	}
+}
+
+// A thinking llama.cpp model behind modelhost has a switch: none answers
+// with no reasoning; a level word thinks at the model's own depth,
+// approximated; a named budget goes on as named. The runtime relays
+// chat@3 to the leaf, the leaf maps the option onto
+// chat_template_kwargs.enable_thinking and reasoning_budget_tokens, and
+// reasoning_applied reports what ran. A required native extension the model
+// takes is admitted and sent, and one it does not take refuses naming it.
+func TestChat3ReasoningEffortReachesALlamaCppModel(t *testing.T) {
+	mediator, subject := reasoningMediator(t)
 	ask := func(reasoning *wire.ChatReasoning) wire.ChatContent {
 		return wire.ChatContent{Messages: []wire.ChatMessage{{Role: wire.RoleUser, Parts: []wire.ChatInputPart{{Kind: wire.PartKindText, Text: "What is the capital of France?"}}}},
-			Options: &wire.ChatOptions{MaxOutput: 4096, Reasoning: reasoning}, Guarantees: []wire.ChatGuarantee{wire.ChatGuaranteeLocalOnly}}
+			Options: &wire.ChatOptions{MaxOutput: 8192, Reasoning: reasoning}, Guarantees: []wire.ChatGuarantee{wire.ChatGuaranteeLocalOnly}}
 	}
 
 	none := runChat3Turn(t, mediator, subject, "effort-none", ask(&wire.ChatReasoning{Effort: wire.ChatReasoningEffortNone}))
@@ -118,19 +165,21 @@ func TestChat3ReasoningEffortReachesALlamaCppModel(t *testing.T) {
 		t.Fatalf("none applied %+v", none.end.ReasoningApplied)
 	}
 
-	low := runChat3Turn(t, mediator, subject, "effort-low", ask(&wire.ChatReasoning{Effort: wire.ChatReasoningEffortLow}))
-	if low.end.Outcome != wire.ChatResultOutcomeCompleted || low.text != "Paris" {
-		t.Fatalf("low: %s/%s text %q", low.end.Outcome, low.end.Cause, low.text)
-	}
-	if thought := strings.Count(low.reasoning, "think "); thought != 1024 || !strings.HasSuffix(low.reasoning, "directly now.\n") {
-		t.Fatalf("low thought %d tokens, ending %q", thought, low.reasoning[max(0, len(low.reasoning)-40):])
-	}
-	if a := low.end.ReasoningApplied; a == nil || a.Effort == nil || *a.Effort != wire.ChatReasoningEffortLow || a.Support != wire.ChatReasoningSupportApplied || a.Budget != nil {
-		t.Fatalf("low applied %+v", low.end.ReasoningApplied)
+	for _, tc := range []struct {
+		effort  wire.ChatReasoningEffort
+		support wire.ChatReasoningSupport
+	}{{wire.ChatReasoningEffortMedium, wire.ChatReasoningSupportApproximated}, {wire.ChatReasoningEffortLow, wire.ChatReasoningSupportApproximated}} {
+		turn := runChat3Turn(t, mediator, subject, "effort-"+tc.effort.String(), ask(&wire.ChatReasoning{Effort: tc.effort}))
+		if turn.end.Outcome != wire.ChatResultOutcomeCompleted || turn.text != "Paris" || strings.Count(turn.reasoning, "think ") != 5000 {
+			t.Fatalf("%s: %s/%s text %q thought %d", tc.effort, turn.end.Outcome, turn.end.Cause, turn.text, strings.Count(turn.reasoning, "think "))
+		}
+		if a := turn.end.ReasoningApplied; a == nil || a.Effort == nil || *a.Effort != tc.effort || a.Level == nil || string(*a.Level) != tc.effort.String() || a.Support != tc.support || a.Budget != nil {
+			t.Fatalf("%s applied %+v", tc.effort, turn.end.ReasoningApplied)
+		}
 	}
 
 	budget := int64(64)
-	capped := runChat3Turn(t, mediator, subject, "effort-budget", ask(&wire.ChatReasoning{Effort: wire.ChatReasoningEffortHigh, Budget: &budget}))
+	capped := runChat3Turn(t, mediator, subject, "effort-budget", ask(&wire.ChatReasoning{Effort: wire.ChatReasoningEffortMedium, Budget: &budget}))
 	if thought := strings.Count(capped.reasoning, "think "); thought != 64 || capped.text != "Paris" {
 		t.Fatalf("budget: thought %d tokens, text %q", thought, capped.text)
 	}

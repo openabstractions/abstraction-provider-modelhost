@@ -14,8 +14,8 @@ RES-L1 to RES-L4 the lease this provider holds.
 Binds: none (records only)
 
 The service loads each model under a [lease](https://openabstractions.github.io/reference.html#concept-resource.lease), serves it for as long as calls
-arrive, and stops the engine and releases the lease when the resource is
-asked for or the idle time passes. It serves three things on two engine
+arrive, and stops the engine and releases the lease for the reasons
+MODELHOST-H8 lists. It serves three things on two engine
 kinds:
 
 | Service | Engine | Models | Rules |
@@ -573,8 +573,7 @@ MODELHOST-L7's check: the socket rule for OA's build, the loopback rule for
 the publisher's. An engine that fails it is stopped, its lease released, and
 the video fails with reason `engine:network-socket` or
 `engine:listener-not-loopback`. The engine stays while video work is queued
-or running and stops the declared idle time (`--idle`, default 5 minutes)
-after the last video. A yield request for its lease is refused while video
+or running, and afterwards it stays loaded under MODELHOST-H8. A yield request for its lease is refused while video
 work is queued or running (MODELHOST-H7).
 
 **[MODELHOST-V6] The provider owns the preset and the bounds.** The
@@ -779,16 +778,22 @@ engine and lease MUST stay in place. The provider answers `refused` when the
 named lease is no longer resident; a fresh table read can then grant from
 any bytes already freed.
 
-**[MODELHOST-H8] The idle time unloads the same way, per resident.** A
-resident nothing has asked for within its idle time MUST be stopped and its
-lease released, on its own clock; a resident still within its idle time is
-untouched by another one's clock running out. The provider stays running
-and serves the next call by loading again. A resident's idle time is its
-model family's engine-profile value, from the same per-family data as its
-cache recipe; a family without one uses the declared `--idle` (default 5
-minutes). A longer idle time changes no yield: a resident with no active or
-retained operation still yields its lease on request (MODELHOST-H7), and an
-idle resident holds no wake lease.
+**[MODELHOST-H8] A loaded model stays loaded until something needs its
+memory.** A healthy resident stays loaded with no idle deadline. A
+competing request for its memory reclaims it through MODELHOST-H7 only
+while no call on it runs or waits. Abstraction.resource raises that
+request for the system as well: on the operating system's memory-pressure
+notice for the memory the resident holds, and, for a resident on a
+discrete graphics card, when the person turns on the operating system's
+power-saving mode. An explicit unload drains admitted work first. Every
+planned stop saves each conversation under MODELHOST-W1 before the engine
+stops. Shutdown, withdrawal (MODELHOST-H9), loss of a required lease and
+engine failure remain safety exits. Every stop records its cause and the
+memory it freed in the provider's log. An idle resident holds no wake
+lease, starts no timer and polls nothing. An operator's explicit `--idle`
+sets a deadline for that provider; absent, there is none. An explicit unload by the person also ends the model's
+residency holding when no other loan uses it; the file stays in the
+operating system's file cache.
 
 **[MODELHOST-H9] Withdrawal ends the provider.** Withdrawing the
 declaration MUST end the provider and its engine. The runtime stops the
@@ -838,13 +843,21 @@ stays refused. Envelopes live in the account's private, no-backup
 `OpenAbstractions/prompt-cache` folder. Each is sealed with a fresh
 AES-256-GCM data key that wrap@1 wraps, and binds the model digest, engine
 build, KV cache types and draft context, the app's cache partition and
-either the chat binding or the prefix's token digest. The store stays under
-its bound, least recently used first, and Clear removes an app's envelopes
-or all of them. A launch with a draft context keeps the cache only when its
+either the chat binding or the prefix's token digest. The store takes at
+most as much space as it leaves free on its volume, measured before each
+write, and an operator's explicit limit is its ceiling. Before a write it
+discards least recently used envelopes until the new one fits. It logs
+every discarded envelope with its reason and size. Clear removes an app's
+envelopes or all of them. Removing an app, a model or a chat its host
+reports deleted removes the envelopes bound to it, and a factory reset
+removes them all. The provider deletes plaintext slot files left in its
+private folder when it starts. A launch with a draft context keeps the cache only when its
 package's `slot_state` is `target+draft`.
 
 - Before an engine stops, each resident conversation whose request allowed
   retention is saved and sealed under its chat binding.
+- Before a conversation's slot is given to another conversation, the
+  conversation it holds is saved and sealed the same way.
 - Before a conversation's request takes a slot that does not hold it, that
   conversation's envelope, when one exists, is restored into the slot.
 - A preload restores its prefix's envelope into slot 0, the slot a fresh

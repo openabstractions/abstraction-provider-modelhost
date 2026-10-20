@@ -104,6 +104,9 @@ type Engine struct {
 	// (MODELHOST-G1).
 	deviceLost func(p *Process, marker string)
 	loadPhase  func(uint64)
+	// loadCtx is the load this launch serves, with the caller's deadline:
+	// the borrow of its model waits for the lender within it.
+	loadCtx context.Context
 	// modelPin is supplied by the content-evidence owner for this launch.
 	modelPin    *programfiles.Placed
 	modelRecord string
@@ -257,7 +260,6 @@ type Process struct {
 	// prompts is this launch's persisted prompt cache, nil for none.
 	prompts         *enginePrompts
 	requestSettings requestSettingsByUse
-	answerReserve   answerReserve
 	loadProgress    *loadProgress
 	logger          *slog.Logger
 	owned           *engineproc.Process
@@ -414,14 +416,18 @@ func (e Engine) start(modelPath, manifest, alias string, grant leaseGrant) (*Pro
 			e.report(fmt.Errorf("modelhost: the engine socket directory: %w", err))
 		}
 	}
+	proofStarted := time.Now()
 	hold, err := e.Files.Launch(context.Background(), e.tree())
+	proofTook := time.Since(proofStarted)
 	if err != nil {
 		reportEndpoint(removeEndpoint())
 		return nil, e.filesRefusal(err)
 	}
 	// An engine OA builds borrows its model from residency and receives
 	// oa-loan:<N> (STO-N4); a refused borrow reads the model file.
+	borrowStarted := time.Now()
 	lent, borrowErr := e.borrow(manifest, alias, grant.lease)
+	borrowTook := time.Since(borrowStarted)
 	e.recordLoanFallback(alias, borrowErr)
 	dropLoan := func() {
 		if lent != nil {
@@ -460,9 +466,11 @@ func (e Engine) start(modelPath, manifest, alias string, grant leaseGrant) (*Pro
 	}
 	var contained *sandbox.Launch
 	var containErr error
+	sandboxStarted := time.Now()
 	if e.Sandboxed {
 		contained, containErr = e.containChat(byPath, e.projector)
 	}
+	sandboxTook := time.Since(sandboxStarted)
 	sampled := ""
 	switch {
 	case contained != nil:
@@ -567,6 +575,8 @@ func (e Engine) start(modelPath, manifest, alias string, grant leaseGrant) (*Pro
 	log := newEngineLog(e.logger, e.Program)
 	e.record("engine launch", slog.String("engine", "llama-server"), slog.String("model", model),
 		slog.String("release", e.Pin.Release), slog.Int64("prepare_ms", time.Since(prepareStarted).Milliseconds()),
+		slog.Int64("proof_ms", proofTook.Milliseconds()), slog.Int64("borrow_ms", borrowTook.Milliseconds()),
+		slog.Int64("sandbox_ms", sandboxTook.Milliseconds()),
 		slog.String("args.private", fmt.Sprintf("%q", args)))
 	progress := &loadProgress{out: e.tap, publish: e.loadPhase}
 	fit := newFitTap(progress)

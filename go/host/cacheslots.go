@@ -1,11 +1,11 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
-	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,6 +26,9 @@ type cacheSlot struct {
 	// persist is set when the conversation's request allowed its prompt
 	// to be kept (inference ExecutionCacheScope's mayPersist).
 	persist bool
+	// saved is the turn, a used value, whose state the store keeps: a
+	// conversation saved after its last turn is not written again.
+	saved uint64
 }
 
 // cacheSlots belongs to one engine launch. In-flight requests keep their slot
@@ -48,6 +51,10 @@ type cacheSlotLease struct {
 	cachePrompt bool
 	evicted     bool
 	cause       string
+	// displaced is the conversation the slot held for another, which may be
+	// kept on disk; it is saved before this lease's request runs, unless the
+	// store still keeps its last turn. Nil when the slot held none.
+	displaced *heldConversation
 }
 
 func newCacheSlots(n int) *cacheSlots {
@@ -115,6 +122,9 @@ func (s *cacheSlots) takeLocked(chosen int, scope, partition string, matching bo
 	var once sync.Once
 	var lease *cacheSlotLease
 	lease = &cacheSlotLease{id: chosen, reused: matching, cachePrompt: partition != "" && (!previous.occupied || previous.partition == partition), evicted: previous.scope != "" && !matching, cause: "not_resident"}
+	if !matching && previous.occupied && previous.persist && previous.scope != "" && previous.partition != "" {
+		lease.displaced = &heldConversation{id: chosen, scope: previous.scope, partition: previous.partition, turn: previous.used, saved: previous.saved == previous.used}
+	}
 	switch {
 	case partition == "":
 		lease.cause = "missing_partition"
@@ -181,6 +191,10 @@ func (s *cacheSlots) setPersist(lease *cacheSlotLease, persist bool) {
 type heldConversation struct {
 	id               int
 	scope, partition string
+	// turn is the slot's used value when it was listed; saved is set when
+	// the store was given that turn's state.
+	turn  uint64
+	saved bool
 }
 
 // persisted are the idle slots holding a conversation that may be kept.
@@ -201,10 +215,20 @@ func (s *cacheSlots) persisted() []heldConversation {
 	var out []heldConversation
 	for i, slot := range s.slots {
 		if slot.occupied && !slot.busy && slot.persist && slot.scope != "" && slot.partition != "" {
-			out = append(out, heldConversation{id: i, scope: slot.scope, partition: slot.partition})
+			out = append(out, heldConversation{id: i, scope: slot.scope, partition: slot.partition, turn: slot.used, saved: slot.saved == slot.used})
 		}
 	}
 	return out
+}
+
+// markSaved records that the store keeps held's state, while the slot
+// still holds that turn.
+func (s *cacheSlots) markSaved(held heldConversation) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if slot := &s.slots[held.id]; slot.used == held.turn && !slot.busy {
+		slot.saved = held.turn
+	}
 }
 
 // errSlotHeld is a title request on an engine whose resident slots all hold
@@ -296,27 +320,23 @@ func (h *Host) prepareScopedCacheRequest(ctx context.Context, host, path string,
 	p := h.engines[host]
 	var slots *cacheSlots
 	var settings requestSettings
-	var reserve answerReserve
 	var prompts *enginePrompts
 	if p != nil {
 		prompts = p.prompts
 		slots = p.cacheSlots
-		reserve = p.answerReserve
 		if len(uses) != 0 {
 			settings = p.requestSettings[uses[0].String()]
 		}
 	}
 	h.engineMu.Unlock()
 	if slots == nil {
-		if len(settings.ChatTemplateKwargs) != 0 || reserve.tokens > 0 {
+		if len(settings.ChatTemplateKwargs) != 0 || bytes.Contains(raw, []byte(`"reasoning_effort"`)) {
 			var body map[string]any
 			if err := json.Unmarshal(raw, &body); err != nil {
 				return nil, nil, err
 			}
-			if len(settings.ChatTemplateKwargs) != 0 {
-				mergeRequestSettings(body, settings)
-			}
-			reserveAnswer(body, reserve)
+			mergeRequestSettings(body, settings)
+			passReasoning(body)
 			out, err := encodeJSON(body)
 			return out, nil, err
 		}
@@ -336,6 +356,14 @@ func (h *Host) prepareScopedCacheRequest(ctx context.Context, host, path string,
 	}
 	if err != nil {
 		return nil, nil, err
+	}
+	// The conversation the slot held for another is saved before the slot
+	// serves this request. The save is the engine's: a caller that gives
+	// up meanwhile does not cut it short.
+	if held := lease.displaced; held != nil && prompts != nil {
+		saving, cancel := p.serving()
+		h.saveConversation(saving, host, p, *held)
+		cancel()
 	}
 	// A conversation's request that takes a slot not holding it first gets
 	// back what the persisted prompt cache kept of it.
@@ -368,7 +396,7 @@ func (h *Host) prepareScopedCacheRequest(ctx context.Context, host, path string,
 	}
 	body["id_slot"], body["cache_prompt"] = lease.id, lease.cachePrompt
 	mergeRequestSettings(body, settings)
-	reserveAnswer(body, reserve)
+	passReasoning(body)
 	out, err := encodeJSON(body)
 	if err != nil {
 		release(false)
@@ -377,76 +405,13 @@ func (h *Host) prepareScopedCacheRequest(ctx context.Context, host, path string,
 	return out, release, nil
 }
 
-// answerReserve is a thinking family's reasoning policy from its engine
-// profile: the share of each output limit kept for the answer, the message
-// that closes reasoning cut at its budget, the reasoning budget of each
-// effort word, and the effort a request that names none gets.
-type answerReserve struct {
-	tokens  int
-	message string
-	budgets map[string]int
-	effort  string
-}
-
-// reserveAnswer decides a thinking model's reasoning for one engine request,
-// and is the one place that does: thinking off, or a reasoning budget in
-// tokens. Its inputs are the request's reasoning_effort, its max_tokens and
-// the family's policy; a later chat@3 reasoning option arrives here as
-// reasoning_effort.
-//
-//   - reasoning_effort "none" turns thinking off (thinkingOff).
-//   - A request that names its own reasoning_budget_tokens or
-//     thinking_budget_tokens keeps it.
-//   - Any other request gets the budget of its effort word, or of the
-//     family's default effort when it names none or one the profile lacks:
-//     reasoning is always bounded (architect ruling 2026-11-12 §3).
-//   - A named max_tokens below twice the answer reserve turns thinking off:
-//     the budget message alone is about twenty tokens, and at max_tokens 10
-//     the forced message spent the whole limit and left a reasoning-only
-//     result (R34 reproduction in commit 38fe32b174).
-//   - A larger max_tokens keeps a quarter of the limit for the answer, at
-//     least the reserve and at most half, and the budget fits in the rest.
-//
-// llama.cpp b10825 reads reasoning_budget_tokens per request and ends the
-// reasoning there. The cut reasoning ends with reasoning_budget_message:
-// without it the model finishes its interrupted thought after the
-// end-of-thinking tag, and that thought becomes answer text. A model
-// without a reasoning section ignores the budget and the switch.
-func reserveAnswer(body map[string]any, reserve answerReserve) {
-	if reserve.tokens <= 0 {
-		return
-	}
-	effort, _ := body["reasoning_effort"].(string)
-	if effort == "none" {
+// passReasoning passes a request's reasoning choice to llama.cpp as its
+// switch: reasoning_effort "none" turns thinking off. Every other field,
+// a named reasoning_budget_tokens included, reaches the engine as sent, and
+// a request that names nothing reaches it unchanged.
+func passReasoning(body map[string]any) {
+	if effort, _ := body["reasoning_effort"].(string); effort == "none" {
 		thinkingOff(body)
-		return
-	}
-	for _, name := range []string{"reasoning_budget_tokens", "thinking_budget_tokens"} {
-		if _, set := body[name]; set {
-			return
-		}
-	}
-	budget, named := reserve.budgets[effort]
-	if !named {
-		budget = reserve.budgets[reserve.effort]
-	}
-	if limit, ok := body["max_tokens"].(float64); ok && limit >= 1 && limit <= 1<<30 && limit == math.Trunc(limit) {
-		n := int(limit)
-		if n < 2*reserve.tokens {
-			thinkingOff(body)
-			return
-		}
-		answer := min(max(n/4, reserve.tokens), n/2)
-		if budget <= 0 || budget > n-answer {
-			budget = n - answer
-		}
-	}
-	if budget <= 0 {
-		return
-	}
-	body["reasoning_budget_tokens"] = budget
-	if _, set := body["reasoning_budget_message"]; !set && reserve.message != "" {
-		body["reasoning_budget_message"] = reserve.message
 	}
 }
 

@@ -6,7 +6,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	modelservice "github.com/openabstractions/abstraction-model/go/service"
 )
@@ -22,8 +21,8 @@ func TestFineTuneUsesItsBaseEngineProfile(t *testing.T) {
 	}
 	recipe := profileCache(hereticFamily, nil, 0)
 	base := profileCache("qwen4-35b-a3b", nil, 0)
-	if recipe.idle != 30*time.Minute || !reflect.DeepEqual(recipe, base) {
-		t.Fatalf("fine-tune recipe idle=%s equal=%v, want 30m and base recipe", recipe.idle, reflect.DeepEqual(recipe, base))
+	if !reflect.DeepEqual(recipe, base) {
+		t.Fatal("the fine-tune's recipe differs from its base's")
 	}
 	entry, ok := modelservice.CatalogEntry("sha256:412000bbbca3f164ba0912a88ee0b6e24758221f40274ca7c73871738c2276d5", 36007915232)
 	if !ok || entry.Family != hereticFamily || entry.DownloadBytes != 36007915232 {

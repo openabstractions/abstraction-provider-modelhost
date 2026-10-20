@@ -2,7 +2,7 @@
 // pinned llama.cpp release staged on this machine, holds its residency under a lease of
 // abstraction.resource/leases@1, serves abstraction.inference/chat@1 on its own
 // OA endpoint for as long as calls arrive, and gives the model and the lease
-// back when the card is asked for or nothing has used it for the idle time.
+// back when something else needs its memory.
 //
 // It bundles no engine and downloads nothing.
 package main
@@ -55,9 +55,9 @@ import (
 const usage = `modelhostd loads one model file with the pinned llama.cpp release staged here,
 holds its residency under a lease of abstraction.resource/leases@1, and serves
 abstraction.inference/chat@1 on its own OA endpoint. One copy is loaded and
-every caller the runtime forwards shares it. When the card is asked for, or
-when nothing has used the model for the idle time, the engine is stopped and
-the lease released.
+every caller the runtime forwards shares it. When another load or the system
+needs its memory, and no call runs on it or waits for it, the engine saves its
+conversations and stops, and the lease is released.
 
 The daemon downloads nothing. --engine names the llama-server of the one
 llama.cpp release this provider launches, staged by 'modelhostd engine install
@@ -249,7 +249,9 @@ Options:
                            prompt cache's keys (normally credentials-v1, the
                            starting runtime's own); without it no prompt
                            cache is kept on disk
-  --idle DURATION          unload a model nothing has asked for; default 5m
+  --idle DURATION          unload a model nothing has asked for this long;
+                           default none: a model stays until something
+                           needs its memory
   --wait DURATION          how long holders have to yield for one load; default 1m
   --ready DURATION         how long a model has to load; default 3m
   --chat-memory-limit N    serve: optional Windows per-process job limit for
@@ -695,6 +697,8 @@ func runServeMode(args []string, stdout, stderr io.Writer, getenv func(string) s
 		fmt.Fprintf(stderr, "modelhostd serve: %v\n", err)
 		return 2
 	}
+	needs := openSystemNeeds(*resourceName, report)
+	defer needs.stop()
 	//unchecked: a platform with no pinned release leaves pin zero, and every call is refused engine:none
 	pin, _ := host.PinnedEngine(runtime.GOOS, runtime.GOARCH)
 	engineCheck := service.EngineCheck{Kind: service.EngineCheckKind, Copy: pin.Release, State: service.EngineUnverified,
@@ -831,7 +835,7 @@ func runServeMode(args []string, stdout, stderr io.Writer, getenv func(string) s
 		Leases:   hostLeases,
 		GPU:      gpu,
 		Resource: *resourceName,
-		Idle:     *idle,
+		Idle:     needs.idle(*idle, report),
 		Wait:     *wait,
 		// Each curated model load reads this machine's memory pool and the
 		// person's chosen context through the runtime's own services.
@@ -936,6 +940,9 @@ func runServeMode(args []string, stdout, stderr io.Writer, getenv func(string) s
 	defer stop()
 	done := make(chan struct{})
 	go func() { defer close(done); model.Run(ctx) }()
+	needsDone := make(chan struct{})
+	go func() { defer close(needsDone); needs.watch(ctx, model.YieldToSystem) }()
+	defer func() { stop(); <-needsDone }()
 	if settings != nil {
 		contextDone := make(chan struct{})
 		go func() { defer close(contextDone); watchModelContext(ctx, settings, model.ContextChanged, report) }()

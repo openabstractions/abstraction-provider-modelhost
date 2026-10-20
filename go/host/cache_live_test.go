@@ -1812,7 +1812,7 @@ func liveProductionCacheKnowledge(t *testing.T, diagnosticOnly bool, awakeMode .
 		}
 	}()
 	engine := h.modelEngine(h.options.Models[0], object)
-	if !reflect.DeepEqual(engine.Arguments, curatedModelArguments(configured, entry)) || engine.cacheRecipe().slots != 0 {
+	if !reflect.DeepEqual(engine.Arguments, curatedModelArguments(configured, entry, h.fileParts(object.Path))) || engine.cacheRecipe().slots != 0 {
 		t.Fatal("production argument/profile owner changed")
 	}
 	forecast, err := engine.cacheRecipe().leaseBytes(object.Size)

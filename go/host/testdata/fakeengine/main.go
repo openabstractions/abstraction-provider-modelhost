@@ -235,15 +235,19 @@ func main() {
 			Messages []struct {
 				Content json.RawMessage `json:"content"`
 			} `json:"messages"`
-			// A request naming reasoning_effort is answered as a thinking
-			// llama-server does: no reasoning section when
-			// chat_template_kwargs enable_thinking is false; otherwise one
-			// "think " token per token of reasoning_budget_tokens, then
-			// reasoning_budget_message, then the answer "Paris".
+			// A request that names reasoning, or whose prompt holds
+			// FAKE_THINK, is answered as a thinking llama-server does: no
+			// reasoning section when chat_template_kwargs enable_thinking is
+			// false; otherwise one "think " token per token of
+			// reasoning_budget_tokens, or 5000 at the model's own depth, then
+			// any reasoning_budget_message, then the answer "Paris". Thinking
+			// that reaches max_tokens ends with finish_reason length and no
+			// answer.
 			ReasoningEffort    *string        `json:"reasoning_effort"`
 			ReasoningBudget    int            `json:"reasoning_budget_tokens"`
 			ReasoningMessage   string         `json:"reasoning_budget_message"`
 			ChatTemplateKwargs map[string]any `json:"chat_template_kwargs"`
+			MaxTokens          int            `json:"max_tokens"`
 			// Tools are answered as llama-server b10825 answers them: a
 			// tool_choice it reads only as a string ("required" forces a
 			// call; an object reads as auto), and parallel_tool_calls true
@@ -336,21 +340,31 @@ func main() {
 			}
 			return
 		}
-		generated := 3
-		if body.ReasoningEffort != nil {
+		generated, finish := 3, "stop"
+		_, switched := body.ChatTemplateKwargs["enable_thinking"]
+		if body.ReasoningEffort != nil || switched || body.ReasoningBudget > 0 || strings.Contains(promptText.String(), "FAKE_THINK") {
 			text, generated = "Paris", 1
 			if on, set := body.ChatTemplateKwargs["enable_thinking"].(bool); !set || on {
-				for range body.ReasoningBudget {
+				depth := body.ReasoningBudget
+				if depth <= 0 {
+					depth = 5000
+				}
+				if body.MaxTokens > 0 && depth >= body.MaxTokens {
+					depth, text, generated, finish = body.MaxTokens, "", 0, "length"
+				}
+				for range depth {
 					chunk(map[string]any{"choices": []map[string]any{{"delta": map[string]any{"reasoning_content": "think "}}}})
 				}
-				if body.ReasoningMessage != "" {
+				if body.ReasoningMessage != "" && finish == "stop" {
 					chunk(map[string]any{"choices": []map[string]any{{"delta": map[string]any{"reasoning_content": body.ReasoningMessage}}}})
 				}
-				generated += body.ReasoningBudget
+				generated += depth
 			}
 		}
-		chunk(map[string]any{"choices": []map[string]any{{"delta": map[string]any{"content": text}}}})
-		chunk(map[string]any{"choices": []map[string]any{{"delta": map[string]any{}, "finish_reason": "stop"}},
+		if text != "" {
+			chunk(map[string]any{"choices": []map[string]any{{"delta": map[string]any{"content": text}}}})
+		}
+		chunk(map[string]any{"choices": []map[string]any{{"delta": map[string]any{}, "finish_reason": finish}},
 			"usage": map[string]any{"prompt_tokens": 3, "completion_tokens": generated}})
 		fmt.Fprint(w, "data: [DONE]\n\n")
 		if flusher != nil {

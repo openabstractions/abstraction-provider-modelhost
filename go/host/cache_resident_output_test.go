@@ -411,11 +411,14 @@ func TestCacheKnowledgeResidentTerminalRepresentations(t *testing.T) {
 					t.Fatalf("invalid terminal continued: error=%v diagnostics=%d calls=%d", err, len(diagnostics), calls)
 				}
 				for _, value := range diagnostics {
-					if (mode == "functional_unanswered_length" || mode == "live_model_default_reasoning_only") && (value["terminal_outcome"] != "failed" || value["terminal_cause"] != "upstream:reasoning_only" || value["upstream_finish_reason"] != "length" || value["requested_max_output"] != int64(4096)) {
-						t.Fatal("unanswered reasoning-only length terminal was accepted")
+					// A reply that reached the caller's output limit while it
+					// reasoned completes with length and its reasoning;
+					// with no answer text the sequence ends there.
+					if (mode == "functional_unanswered_length" || mode == "live_model_default_reasoning_only") && (value["terminal_outcome"] != "completed" || value["finish_reason"] != "length" || value["visible_text_bytes"] != 0 || value["upstream_finish_reason"] != "length" || value["requested_max_output"] != int64(4096)) {
+						t.Fatal("unanswered reasoning-only length terminal lost its length finish or gained answer text")
 					}
-					if mode == "sealed_reasoning" && (value["terminal_outcome"] != "failed" || value["terminal_cause"] != "upstream:reasoning_only" || value["opaque_replay_count"].(int) == 0 || value["opaque_replay_valid"] != true) {
-						t.Fatal("actual sealed-only Q8 refusal or seal evidence lost")
+					if mode == "sealed_reasoning" && (value["terminal_outcome"] != "completed" || value["finish_reason"] != "length" || value["visible_text_bytes"] != 0 || value["opaque_replay_count"].(int) == 0 || value["opaque_replay_valid"] != true) {
+						t.Fatal("actual sealed-only Q8 length completion or seal evidence lost")
 					}
 					if mode == "sealed_reasoning" && (value["reported_output_tokens"] != int64(128) || value["upstream_finish_reason"] != "length" || value["requested_max_output"] != int64(128)) {
 						t.Fatal("cap-before-answer diagnostic control lost")

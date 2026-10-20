@@ -16,7 +16,6 @@ import (
 	"os/exec"
 	account "os/user"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -26,9 +25,7 @@ import (
 
 	"github.com/openabstractions/abstraction-facade/go/programfiles"
 	identity "github.com/openabstractions/abstraction-identity"
-	"github.com/openabstractions/abstraction-identity/listen"
 	"github.com/openabstractions/abstraction-provider-kit/go/abstraction/provider/engine"
-	"github.com/openabstractions/abstraction-provider-kit/go/enginelaunch"
 	"github.com/openabstractions/abstraction-provider-kit/go/residency"
 	"github.com/openabstractions/abstraction-resource/go/instrument"
 	resourceservice "github.com/openabstractions/abstraction-resource/go/service"
@@ -37,11 +34,8 @@ import (
 	"github.com/openabstractions/abstraction-rights/go/authorization"
 	rightsclient "github.com/openabstractions/abstraction-rights/go/client"
 	"github.com/openabstractions/abstraction-rights/go/service/enforce"
-	"github.com/openabstractions/abstraction-storage-over-local-stores/go/snapshot"
-	"github.com/openabstractions/abstraction-storage-over-local-stores/go/source"
 	storage "github.com/openabstractions/abstraction-storage/go"
 	lend2 "github.com/openabstractions/abstraction-storage/go/abstraction/storage/lend2"
-	"golang.org/x/sys/windows"
 )
 
 // pipeNames numbers this process's pipe names. A wall-clock reading repeats
@@ -87,121 +81,21 @@ func TestLiveLoanChat(t *testing.T) {
 		os.RemoveAll(sockets)
 	})
 
-	// An isolated home holding only the model, in the Hugging Face cache's
-	// own layout.
-	home := t.TempDir()
-	const revision = "0000000000000000000000000000000000000000"
-	snapshotDir := filepath.Join(home, ".cache", "huggingface", "hub", "models--oa-test--loan-GGUF", "snapshots", revision)
-	if err := os.MkdirAll(snapshotDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	// The hub's blob layout: the blob is named by its SHA-256 and the
-	// snapshot file holds the same bytes (a copy on a Windows without
-	// symbolic links), so the store publishes the weights' digest.
-	weights, err := os.ReadFile(modelFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	weightsSum := sha256.Sum256(weights)
-	weights = nil
-	blobs := filepath.Join(home, ".cache", "huggingface", "hub", "models--oa-test--loan-GGUF", "blobs")
-	if err := os.MkdirAll(blobs, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Link(modelFile, filepath.Join(blobs, hex.EncodeToString(weightsSum[:]))); err != nil {
-		t.Fatalf("hard-link the model into the isolated home: %v", err)
-	}
-	linked := filepath.Join(snapshotDir, filepath.Base(modelFile))
-	if err := os.Link(modelFile, linked); err != nil {
-		t.Fatalf("hard-link the model into the isolated home: %v", err)
-	}
-	refs := filepath.Join(home, ".cache", "huggingface", "hub", "models--oa-test--loan-GGUF", "refs")
-	if err := os.MkdirAll(refs, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(refs, "main"), []byte(revision), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	isolated := func(string) string { return "" }
-	taken := snapshot.Take(source.Env{GOOS: runtime.GOOS, Home: home, Getenv: isolated}, snapshot.Adapters())
-	var store, manifest string
-	for _, m := range taken.Page.Manifests {
-		store, manifest = m.Manifest.Store, m.Manifest.ID
-	}
-	if manifest == "" || len(taken.Page.Manifests) != 1 {
-		t.Fatalf("the isolated home publishes %d manifests: %+v", len(taken.Page.Manifests), taken.Page.Manifests)
-	}
-	info, err := os.Stat(linked)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// residencyd, as installed: its own process, a clean environment, this
-	// test's program as the one borrower it grants.
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	endpoint := fmt.Sprintf(`\\.\pipe\oa-loan-live-%d-%d`, os.Getpid(), pipeNames.Add(1))
-	var lenderLog lockedBuffer
-	args := []string{"serve", "--endpoint", endpoint, "--state", t.TempDir(), "--borrower-program", self, "--home", home, "--config", ""}
+	home := liveHubHome(t, modelFile, os.Getenv("MODELHOST_LIVE_MODEL_DIGEST"))
+	store, manifest, linked, info := home.store, home.manifest, home.linked, home.info
 	// OA_LIVE_LOAN_DEVICE=1: residencyd holds the weights in card:0's device
 	// memory (KIT-MR9) under a resource service of this test's own, and the
 	// engines import them (KIT-MB8).
 	device := os.Getenv("OA_LIVE_LOAN_DEVICE") == "1"
-	if device {
-		args = append(args, "--hold", "card:0", "--resource-endpoint", serveTestResources(t))
-	}
-	// residencyd decides through the Rights client of the runtime that
-	// started it (providerhost.RuntimeServer): this test starts it as the
-	// runtime does, with a runtime leaf and the launcher handle that proves
-	// its parent.
-	leafDir, err := enginelaunch.NewSocketDir(filepath.Join(filepath.Dir(sockets), fmt.Sprintf("r%d", os.Getpid())))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer leafDir.Remove()
-	leaf, err := enginelaunch.NewInheritedEndpoint(leafDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer leaf.Close()
-	for _, h := range leaf.Inherit() {
-		if err := windows.SetHandleInformation(windows.Handle(h), windows.HANDLE_FLAG_INHERIT, windows.HANDLE_FLAG_INHERIT); err != nil {
-			t.Fatal(err)
-		}
-	}
-	lender := exec.Command(residencyd, args...)
-	lender.Env = append(append([]string{"SystemRoot=" + os.Getenv("SystemRoot"), "USERPROFILE=" + home, "TEMP=" + t.TempDir(),
-		identity.RuntimeLeafVariable + "=" + leaf.Argument()}, leaf.Environment()...),
-		serveTestBorrowRights(t, self, residencyd, manifest)...)
-	lender.SysProcAttr = &syscall.SysProcAttr{AdditionalInheritedHandles: syscallHandles(leaf.Inherit())}
-	lender.Stdout, lender.Stderr = &lenderLog, &lenderLog
-	err = lender.Start()
-	if handed := leaf.Handed(); handed != nil {
-		t.Fatal(handed)
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
+	lender := startLiveResidencyd(t, residencyd, home, sockets, device, t.TempDir())
+	endpoint, client, lenderLog := lender.endpoint, lender.client, lender.log
 	defer func() {
-		//unchecked: stopping the test's own lender; its log is checked above
-		lender.Process.Kill()
-		//unchecked: the killed lender's exit status
-		lender.Wait()
+		lender.stop()
 		if out != "" {
 			//unchecked: evidence copy
 			os.WriteFile(filepath.Join(out, "residencyd.log"), lenderLog.Bytes(), 0o644)
 		}
 	}()
-	client := lend2.NewLendingClient(listen.FrameClient{Endpoint: endpoint}.WithDefaults(time.Minute, residency.MaxFrameBytes))
-	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(100 * time.Millisecond) {
-		if _, err := client.Loans("", 1); err == nil {
-			break
-		} else if time.Now().After(deadline) {
-			t.Fatalf("residencyd did not answer: %v\n%s", err, lenderLog.String())
-		}
-	}
 	lent, err := ResidencyBorrowing(endpoint, residencyd, 2*time.Minute)
 	if err != nil {
 		t.Fatal(err)
@@ -244,7 +138,7 @@ func TestLiveLoanChat(t *testing.T) {
 	if err != nil {
 		t.Fatalf("inspect the engine process %d: %v", pid, err)
 	}
-	evidence := checkNoModelFileViews(t, seen, device, modelFile, linked, home)
+	evidence := checkNoModelFileViews(t, seen, device, modelFile, linked, home.dir)
 	committed1 := adapterCommitted(t)
 
 	h2 := open(&second)
@@ -258,7 +152,7 @@ func TestLiveLoanChat(t *testing.T) {
 	if err != nil {
 		t.Fatalf("inspect the second engine process %d: %v", pid2, err)
 	}
-	checkNoModelFileViews(t, seen2, device, modelFile, linked, home)
+	checkNoModelFileViews(t, seen2, device, modelFile, linked, home.dir)
 	committed2 := adapterCommitted(t)
 
 	page, err := client.Loans("", 64)

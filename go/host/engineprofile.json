@@ -4,11 +4,7 @@
     "ctx_checkpoints": 2,
     "checkpoint_mib": 128,
     "auto_slots": 4,
-    "answer_reserve_tokens": 256,
-    "reasoning_budgets": {"low": 1024, "medium": 4096, "high": 16384},
-    "default_reasoning_effort": "medium",
-    "prefill_share_tokens": 512,
-    "reasoning_budget_message": "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n"
+    "prefill_share_tokens": 512
   },
   "qwen3.6-35b-a3b": {
     "cache_ram_mib": 1536,
@@ -19,12 +15,7 @@
     "checkpoint_cap_mib": 4096,
     "auto_slots": 4,
     "slot_context": "divided",
-    "idle_minutes": 30,
-    "answer_reserve_tokens": 256,
-    "reasoning_budgets": {"low": 1024, "medium": 4096, "high": 16384},
-    "default_reasoning_effort": "medium",
-    "prefill_share_tokens": 512,
-    "reasoning_budget_message": "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n"
+    "prefill_share_tokens": 512
   },
   "qwen4-35b-a3b": {
     "cache_ram_mib": 1536,
@@ -35,11 +26,6 @@
     "checkpoint_cap_mib": 4096,
     "auto_slots": 4,
     "slot_context": "divided",
-    "idle_minutes": 30,
-    "answer_reserve_tokens": 256,
-    "reasoning_budgets": {"low": 1024, "medium": 4096, "high": 16384},
-    "default_reasoning_effort": "medium",
-    "prefill_share_tokens": 512,
-    "reasoning_budget_message": "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n"
+    "prefill_share_tokens": 512
   }
 }

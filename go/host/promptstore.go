@@ -2,9 +2,8 @@ package host
 
 import (
 	"bufio"
+	"bytes"
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -14,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,6 +21,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/openabstractions/abstraction-credentials/go/sealed"
 )
 
 // The persisted prompt cache's envelope store (CONTRACT.md MODELHOST-W1's
@@ -81,9 +83,27 @@ func (k promptKey) header() []byte {
 }
 
 // name is the envelope's file name: its partition's tag, so a Clear of
-// one app finds its envelopes, then the header's digest.
+// one app finds its envelopes, its engine build's tag, so each build keeps
+// to its own states in a folder it shares, then the header's digest.
 func (k promptKey) name() string {
+	return partitionTag(k.Partition) + "-" + buildTag(k.Engine) + "-" + digestHex(k.header())[:32] + promptExt
+}
+
+// legacyName is the name saves before the build tag gave an envelope.
+func (k promptKey) legacyName() string {
 	return partitionTag(k.Partition) + "-" + digestHex(k.header())[:32] + promptExt
+}
+
+func buildTag(engine string) string { return digestHex([]byte(engine))[:12] }
+
+// nameBuild is the build tag of an envelope's file name; ok is false for a
+// name without one.
+func nameBuild(name string) (string, bool) {
+	parts := strings.Split(strings.TrimSuffix(name, promptExt), "-")
+	if len(parts) != 3 {
+		return "", false
+	}
+	return parts[1], true
 }
 
 func partitionTag(partition string) string { return digestHex([]byte(partition))[:16] }
@@ -109,9 +129,14 @@ func (s *promptStore) refuse(err error) error {
 
 // promptStore is the account's envelope folder.
 type promptStore struct {
-	dir  string
-	wrap KeyWrapper
-	// max is the store's bound, prompt_cache_max_use; guarded by mu.
+	dir    string
+	wrap   KeyWrapper
+	logger *slog.Logger
+	// free reads the free space of the store's volume; nil is the
+	// operating system's own reading (promptFreeBytes).
+	free func(dir string) (uint64, error)
+	// max is the operator's limit, prompt_cache_max_use, zero for none; the
+	// free space of the volume bounds the store either way. Guarded by mu.
 	max int64
 	// off is prompt_cache_persist turned off: nothing is sealed or opened.
 	off atomic.Bool
@@ -129,20 +154,16 @@ type promptStore struct {
 
 // setPolicy applies the person's Faster replies settings live (ruling 14):
 // persist off removes every envelope and keeps none from then on; max, the
-// store's bound, evicts down to it at once. A max of zero or less is
-// DefaultPromptCacheMax.
-func (s *promptStore) setPolicy(persist bool, max int64) error {
-	if max <= 0 {
-		max = DefaultPromptCacheMax
-	}
+// operator's limit, evicts down to it at once. Zero or less sets none.
+func (s *promptStore) setPolicy(persist bool, limit int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.max = max
+	s.max = max(limit, 0)
 	s.off.Store(!persist)
 	if !persist {
 		return s.clearLocked("")
 	}
-	s.evictLocked("")
+	s.fitLocked(0, 0, "")
 	return nil
 }
 
@@ -150,7 +171,7 @@ func (s *promptStore) setPolicy(persist bool, max int64) error {
 var errPromptMiss = errors.New("modelhost: no usable persisted prompt")
 
 // seal writes parts, plaintext slot files, as key's envelope, replacing any
-// older one, and keeps the store under its bound.
+// older one, and keeps the store within its budget (fitLocked).
 func (s *promptStore) seal(ctx context.Context, key promptKey, parts []string) error {
 	if len(parts) == 0 || len(parts) > maxPromptParts {
 		return fmt.Errorf("modelhost: an envelope holds 1 to %d parts", maxPromptParts)
@@ -173,12 +194,32 @@ func (s *promptStore) seal(ctx context.Context, key promptKey, parts []string) e
 	if len(wrapped) == 0 || len(wrapped) > maxPromptWrapped {
 		return fmt.Errorf("modelhost: the wrapped key is %d bytes", len(wrapped))
 	}
-	aead, err := promptAEAD(dataKey)
+	var salt [sealed.SaltBytes]byte
+	if _, err := rand.Read(salt[:]); err != nil {
+		return err
+	}
+	digest := sha256.Sum256(header)
+	frames, err := sealed.New(dataKey, salt, digest[:], promptFrame)
 	if err != nil {
 		return err
 	}
 	final := filepath.Join(s.dir, key.name())
-	tmp, err := os.CreateTemp(s.dir, "seal-*.tmp")
+	// The save holds its lock file's lock while its envelope is unfinished:
+	// a sweep leaves the envelope of a save in progress (sweep).
+	lock, err := os.CreateTemp(s.dir, "seal-*"+saveLockExt)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		//unchecked: closing releases the lock; the file is removed after
+		lock.Close()
+		//unchecked: an empty lock file left behind holds nothing
+		os.Remove(lock.Name())
+	}()
+	if !tryLockSave(lock) {
+		return errors.New("modelhost: the save's own lock file is locked")
+	}
+	tmp, err := os.OpenFile(strings.TrimSuffix(lock.Name(), saveLockExt)+saveExt, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
@@ -201,45 +242,33 @@ func (s *promptStore) seal(ctx context.Context, key promptKey, parts []string) e
 	if _, err := w.Write(head); err != nil {
 		return err
 	}
-	frames := &promptFrames{aead: aead, bound: sha256.Sum256(header), out: w}
-	if _, err := rand.Read(frames.salt[:]); err != nil {
+	if _, err := w.Write(salt[:]); err != nil {
 		return err
 	}
-	if _, err := w.Write(frames.salt[:]); err != nil {
-		return err
-	}
-	var plain []byte
+	// The plaintext stream is each part's size and its bytes, in order.
+	var stream []io.Reader
 	for _, part := range parts {
 		f, err := os.Open(part)
 		if err != nil {
 			return err
 		}
+		defer f.Close()
 		info, err := f.Stat()
 		if err != nil {
-			f.Close()
 			return err
 		}
-		plain = binary.BigEndian.AppendUint64(plain[:0], uint64(info.Size()))
-		if err := frames.write(plain); err != nil {
-			f.Close()
-			return err
-		}
-		_, err = io.Copy(frames, f)
-		f.Close()
-		if err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+		stream = append(stream, bytes.NewReader(binary.BigEndian.AppendUint64(nil, uint64(info.Size()))), io.LimitReader(f, info.Size()))
 	}
-	if err := frames.close(); err != nil {
+	if err := frames.Seal(ctx, io.MultiReader(stream...), w); err != nil {
 		return err
 	}
+	// No flush to the disk is awaited: every frame authenticates, and an
+	// envelope a crash cut short is a miss that is removed.
 	if err := w.Flush(); err != nil {
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
+	info, err := tmp.Stat()
+	if err != nil {
 		return err
 	}
 	if err := tmp.Close(); err != nil {
@@ -250,13 +279,17 @@ func (s *promptStore) seal(ctx context.Context, key promptKey, parts []string) e
 	if s.off.Load() || s.cleared != began {
 		// Turned off or cleared while this envelope was written: it is
 		// not kept.
+		s.discard(info.Size(), "cleared during save")
+		return nil
+	}
+	if !s.fitLocked(info.Size(), 0, final) {
+		s.discard(info.Size(), "no room: larger than the operator's limit or than the free space it would leave")
 		return nil
 	}
 	if err := os.Rename(tmp.Name(), final); err != nil {
 		return err
 	}
 	committed = true
-	s.evictLocked(final)
 	return nil
 }
 
@@ -276,6 +309,7 @@ func (s *promptStore) open(ctx context.Context, key promptKey, dest []string) (i
 	if err != nil {
 		return 0, err
 	}
+	original, statErr := f.Stat()
 	n, err := s.decrypt(ctx, key, bufio.NewReaderSize(f, 1<<20), dest)
 	f.Close()
 	if err != nil {
@@ -285,8 +319,12 @@ func (s *promptStore) open(ctx context.Context, key promptKey, dest []string) (i
 		}
 		if errors.Is(err, errPromptMiss) {
 			s.mu.Lock()
-			//unchecked: a damaged or foreign envelope is dropped; the miss is the answer
-			os.Remove(path)
+			// A save may have replaced the envelope since it was read: only
+			// the envelope read, by its size and time, is removed.
+			if current, e := os.Stat(path); statErr == nil && e == nil && current.Size() == original.Size() &&
+				current.ModTime().Equal(original.ModTime()) && os.Remove(path) == nil {
+				s.discard(original.Size(), "invalid envelope")
+			}
 			s.mu.Unlock()
 		}
 		return 0, err
@@ -321,14 +359,18 @@ func (s *promptStore) decrypt(ctx context.Context, key promptKey, r io.Reader, d
 		}
 		return 0, errPromptMiss
 	}
-	aead, err := promptAEAD(dataKey)
+	var salt [sealed.SaltBytes]byte
+	if _, err := io.ReadFull(r, salt[:]); err != nil {
+		return 0, errPromptMiss
+	}
+	digest := sha256.Sum256(header)
+	opening, err := sealed.New(dataKey, salt, digest[:], promptFrame)
 	if err != nil {
 		return 0, err
 	}
-	frames := &promptFrames{aead: aead, bound: sha256.Sum256(header), in: r}
-	if _, err := io.ReadFull(r, frames.salt[:]); err != nil {
-		return 0, errPromptMiss
-	}
+	frames := opening.Reader(r)
+	//unchecked: Close stops the reading and reports nothing
+	defer frames.Close()
 	parts := 0
 	size := make([]byte, 8)
 	for {
@@ -345,12 +387,12 @@ func (s *promptStore) decrypt(ctx context.Context, key promptKey, r io.Reader, d
 		if err != nil {
 			return 0, err
 		}
-		copied, err := io.Copy(out, io.LimitReader(frames, n))
+		copied, err := frames.CopyTo(out, n)
 		if cerr := out.Close(); err == nil {
 			err = cerr
 		}
 		if err != nil || copied != n {
-			if err != nil && !errors.Is(err, errPromptMiss) {
+			if err != nil && !errors.Is(err, sealed.ErrDamaged) {
 				return 0, err
 			}
 			return 0, errPromptMiss
@@ -360,7 +402,9 @@ func (s *promptStore) decrypt(ctx context.Context, key promptKey, r io.Reader, d
 			return 0, err
 		}
 	}
-	if !frames.ended || parts == 0 {
+	// The loop ends on io.EOF, which the frames give only after the last
+	// frame with nothing behind it.
+	if parts == 0 {
 		return 0, errPromptMiss
 	}
 	return parts, nil
@@ -380,137 +424,159 @@ func readPromptField(r io.Reader, most int) ([]byte, error) {
 	return out, err
 }
 
-func promptAEAD(key []byte) (cipher.AEAD, error) {
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	return cipher.NewGCM(block)
-}
-
-// promptFrames is the envelope's framed stream: each frame is a 4-byte
-// ciphertext length and the ciphertext of at most promptFrame plaintext
-// bytes. Its nonce is the envelope's random salt and the frame's counter,
-// and its associated data is the header's digest, the counter and whether it
-// is the last frame. A reordered, dropped or truncated frame fails.
-type promptFrames struct {
-	aead  cipher.AEAD
-	bound [32]byte
-	salt  [4]byte
-	count uint64
-	// writing
-	out     io.Writer
-	pending []byte
-	// reading
-	in    io.Reader
-	plain []byte
-	ended bool
-}
-
-func (f *promptFrames) nonce() []byte {
-	n := make([]byte, 0, 12)
-	n = append(n, f.salt[:]...)
-	return binary.BigEndian.AppendUint64(n, f.count)
-}
-
-func (f *promptFrames) aad(last bool) []byte {
-	a := append([]byte{}, f.bound[:]...)
-	a = binary.BigEndian.AppendUint64(a, f.count)
-	if last {
-		return append(a, 1)
-	}
-	return append(a, 0)
-}
-
-func (f *promptFrames) Write(p []byte) (int, error) {
-	n := len(p)
-	for len(p) > 0 {
-		take := min(promptFrame-len(f.pending), len(p))
-		f.pending = append(f.pending, p[:take]...)
-		p = p[take:]
-		if len(f.pending) == promptFrame {
-			if err := f.emit(false); err != nil {
-				return 0, err
-			}
-		}
-	}
-	return n, nil
-}
-
-func (f *promptFrames) write(p []byte) error { _, err := f.Write(p); return err }
-
-func (f *promptFrames) emit(last bool) error {
-	sealed := f.aead.Seal(nil, f.nonce(), f.pending, f.aad(last))
-	var size [4]byte
-	binary.BigEndian.PutUint32(size[:], uint32(len(sealed)))
-	if _, err := f.out.Write(size[:]); err != nil {
-		return err
-	}
-	if _, err := f.out.Write(sealed); err != nil {
-		return err
-	}
-	f.count++
-	f.pending = f.pending[:0]
-	return nil
-}
-
-// close writes the last frame, which may be empty.
-func (f *promptFrames) close() error { return f.emit(true) }
-
-func (f *promptFrames) Read(p []byte) (int, error) {
-	for len(f.plain) == 0 {
-		if f.ended {
-			return 0, io.EOF
-		}
-		if err := f.next(); err != nil {
-			return 0, err
-		}
-	}
-	n := copy(p, f.plain)
-	f.plain = f.plain[n:]
-	return n, nil
-}
-
-func (f *promptFrames) next() error {
-	var size [4]byte
-	if _, err := io.ReadFull(f.in, size[:]); err != nil {
-		return errPromptMiss
-	}
-	n := binary.BigEndian.Uint32(size[:])
-	if n < uint32(f.aead.Overhead()) || n > uint32(promptFrame+f.aead.Overhead()) {
-		return errPromptMiss
-	}
-	sealed := make([]byte, n)
-	if _, err := io.ReadFull(f.in, sealed); err != nil {
-		return errPromptMiss
-	}
-	// The frame says whether it is the last by which associated data opens it.
-	for _, last := range []bool{false, true} {
-		if plain, err := f.aead.Open(sealed[:0:0], f.nonce(), sealed, f.aad(last)); err == nil {
-			f.plain, f.ended = plain, last
-			f.count++
-			if last {
-				// Nothing may follow the last frame.
-				var extra [1]byte
-				if k, _ := f.in.Read(extra[:]); k != 0 {
-					return errPromptMiss
-				}
-			}
-			return nil
-		}
-	}
-	return errPromptMiss
-}
-
-// evictLocked removes the least recently used envelopes until the store
-// holds at most its bound; keep, the envelope just written, goes last.
-func (s *promptStore) evictLocked(keep string) {
-	if s.max <= 0 {
-		return
-	}
+// sweep runs once when the provider starts. It deletes the unfinished
+// envelopes a stopped save left, and leaves those of a save in progress in
+// another provider sharing the folder. It keeps the envelopes of engine,
+// this provider's build, and of every build in installed, the builds whose
+// launches can restore them; it deletes the rest. Each deletion is logged
+// with its reason and size. An envelope of engine saved before names held a
+// build tag takes its new name.
+func (s *promptStore) sweep(engine string, installed []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
 		return
+	}
+	readable := map[string]bool{buildTag(engine): true}
+	for _, build := range installed {
+		readable[buildTag(build)] = true
+	}
+	for _, e := range entries {
+		name := e.Name()
+		info, err := e.Info()
+		if err != nil || !e.Type().IsRegular() {
+			continue
+		}
+		path := filepath.Join(s.dir, name)
+		reason := ""
+		switch {
+		case strings.HasPrefix(name, "seal-") && strings.HasSuffix(name, saveExt):
+			if !saveInProgress(path) {
+				reason = "an unfinished save"
+				//unchecked: a lock file nobody holds locks nothing; a later start finds none
+				os.Remove(strings.TrimSuffix(path, saveExt) + saveLockExt)
+			}
+		case strings.HasSuffix(name, promptExt):
+			tag, ok := nameBuild(name)
+			if !ok {
+				key, read := envelopeKey(path)
+				if !read {
+					continue
+				}
+				tag = buildTag(key.Engine)
+				if key.Engine == engine && key.legacyName() == name {
+					//unchecked: an envelope left under its old name is only missed by a restore
+					os.Rename(path, filepath.Join(s.dir, key.name()))
+					continue
+				}
+			}
+			if !readable[tag] {
+				reason = "no installed engine build reads it"
+			}
+		}
+		if reason != "" && os.Remove(path) == nil {
+			s.discard(info.Size(), reason)
+		}
+	}
+}
+
+// envelopeKey reads the key an envelope's plaintext header binds; ok is
+// false for a file that is no readable envelope.
+func envelopeKey(path string) (promptKey, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return promptKey{}, false
+	}
+	defer f.Close()
+	magic := make([]byte, len(promptMagic))
+	if _, err := io.ReadFull(f, magic); err != nil || string(magic) != promptMagic {
+		return promptKey{}, false
+	}
+	header, err := readPromptField(f, maxPromptHeader)
+	if err != nil {
+		return promptKey{}, false
+	}
+	var key promptKey
+	if json.Unmarshal(header, &key) != nil || key.Engine == "" {
+		return promptKey{}, false
+	}
+	return key, true
+}
+
+// A save in progress holds the lock of seal-<n>.lock and writes its
+// envelope to seal-<n>.tmp.
+const (
+	saveLockExt = ".lock"
+	saveExt     = ".tmp"
+)
+
+// holds reports whether the store keeps an envelope of key.
+func (s *promptStore) holds(key promptKey) bool {
+	_, err := os.Stat(filepath.Join(s.dir, key.name()))
+	return err == nil
+}
+
+// saveInProgress reports whether a save still writes the unfinished
+// envelope at path: its lock file is there and locked.
+func saveInProgress(path string) bool {
+	lock, err := os.OpenFile(strings.TrimSuffix(path, saveExt)+saveLockExt, os.O_RDWR, 0)
+	if err != nil {
+		return false
+	}
+	defer lock.Close()
+	return !tryLockSave(lock)
+}
+
+// reserve makes room before the engine writes a save of key: the engine's
+// plain file and its envelope, each estimated at the size of key's last
+// envelope or else of the largest envelope the store holds. Least recently
+// used envelopes go first. A save that would not fit is discarded, logged
+// with its estimate, and reserve reports false; with no estimate it
+// reports true.
+func (s *promptStore) reserve(key promptKey) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	estimate := int64(0)
+	if info, err := os.Stat(filepath.Join(s.dir, key.name())); err == nil {
+		estimate = info.Size()
+	} else if entries, err := os.ReadDir(s.dir); err == nil {
+		for _, e := range entries {
+			if info, err := e.Info(); err == nil && strings.HasSuffix(e.Name(), promptExt) {
+				estimate = max(estimate, info.Size())
+			}
+		}
+	}
+	if estimate == 0 || s.fitLocked(estimate, estimate, "") {
+		return true
+	}
+	s.discard(estimate, "no room: the save and its plain file would fill the volume")
+	return false
+}
+
+// discard logs one saved state the store let go, with its reason and size.
+func (s *promptStore) discard(size int64, reason string) {
+	if s.logger != nil {
+		s.logger.Info("prompt cache: discarded a saved chat state", "bytes", size, "reason", reason)
+	}
+}
+
+// fitLocked discards least recently used envelopes until an envelope of
+// incoming bytes fits: the store takes at most as much space as it leaves
+// free on its volume, measured now, and at most the operator's limit when
+// one is set. transient bytes are still to be written beside it and taken
+// back after, the engine's plain file of a save not yet written; they count
+// against the free space alone. replacing is the envelope incoming
+// replaces, whose bytes it frees. It reports whether incoming fits; one
+// that would not fit alone discards nothing. A free space that cannot be
+// read leaves the operator's limit alone, logged. The envelopes of every
+// engine build share the space and its order: a build no launch uses goes
+// on aging, and its states are the first discarded. An envelope another
+// provider holds open to restore it stays.
+func (s *promptStore) fitLocked(incoming, transient int64, replacing string) bool {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return true
 	}
 	type held struct {
 		path string
@@ -518,7 +584,7 @@ func (s *promptStore) evictLocked(keep string) {
 		used time.Time
 	}
 	var all []held
-	var total int64
+	var others, replaced int64
 	for _, e := range entries {
 		if !strings.HasSuffix(e.Name(), promptExt) || !e.Type().IsRegular() {
 			continue
@@ -528,26 +594,49 @@ func (s *promptStore) evictLocked(keep string) {
 			continue
 		}
 		path := filepath.Join(s.dir, e.Name())
-		all = append(all, held{path, info.Size(), info.ModTime()})
-		total += info.Size()
-	}
-	slices.SortFunc(all, func(a, b held) int {
-		if (a.path == keep) != (b.path == keep) {
-			if a.path == keep {
-				return 1
-			}
-			return -1
+		if path == replacing {
+			replaced = info.Size()
+			continue
 		}
-		return a.used.Compare(b.used)
-	})
+		all = append(all, held{path, info.Size(), info.ModTime()})
+		others += info.Size()
+	}
+	read := s.free
+	if read == nil {
+		read = promptFreeBytes
+	}
+	free, freeErr := read(s.dir)
+	if freeErr != nil && s.logger != nil {
+		s.logger.Warn("prompt cache: the free space of its volume is unknown; only the operator's limit bounds it", "error", freeErr)
+	}
+	room := int64(min(free, uint64(1<<62))) + replaced
+	fits := func() (bool, string) {
+		if s.max > 0 && others+incoming > s.max {
+			return false, "least recently used; the operator's limit"
+		}
+		if freeErr == nil && others+incoming+transient > room {
+			return false, "least recently used; the store keeps no more than it leaves free on its volume"
+		}
+		return true, ""
+	}
+	// A state that would not fit with every other one gone costs none of them.
+	if s.max > 0 && incoming > s.max || freeErr == nil && incoming+transient > room+others {
+		return false
+	}
+	slices.SortFunc(all, func(a, b held) int { return a.used.Compare(b.used) })
 	for _, h := range all {
-		if total <= s.max {
-			return
+		ok, reason := fits()
+		if ok {
+			return true
 		}
 		if os.Remove(h.path) == nil {
-			total -= h.size
+			others -= h.size
+			room += h.size
+			s.discard(h.size, reason)
 		}
 	}
+	ok, _ := fits()
+	return ok
 }
 
 // clear removes every envelope of partition, or every envelope when
@@ -602,7 +691,10 @@ func (s *promptStore) clearLocked(partition string) error {
 	var errs []error
 	for _, e := range entries {
 		if strings.HasSuffix(e.Name(), promptExt) && strings.HasPrefix(e.Name(), prefix) {
-			if err := os.Remove(filepath.Join(s.dir, e.Name())); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			info, statErr := e.Info()
+			if err := os.Remove(filepath.Join(s.dir, e.Name())); err == nil && statErr == nil {
+				s.discard(info.Size(), "cleared")
+			} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
 				errs = append(errs, err)
 			}
 		}

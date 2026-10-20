@@ -51,7 +51,8 @@ runtime refuses its declaration with engine-package:by-path (MODELHOST-P1).
   --state DIR              this provider's state folder
   --resource NAME          the resource the engine leases
   --resource-endpoint E    the runtime's resource service
-  --idle DURATION          stop the engine after this long unused; default 5m
+  --idle DURATION          stop the engine after this long unused; default
+                           none: it stays until something needs its memory
   --wait DURATION          how long holders have to yield; default 1m
   --ready DURATION         the engine's readiness bound; default 3m
   --memory-limit BYTES     the engine job's per-process memory limit
@@ -264,7 +265,9 @@ func runServePackage(args []string, stdout, stderr io.Writer, getenv func(string
 		name = packageResource(pkg.Manifest)
 	}
 	leases := resource.NewWithTransport(listen.FrameClient{Endpoint: leaseEndpoint})
-	h, err := holder.New(holder.Options{Leases: leases, Resource: name, Idle: *idle, Wait: *wait,
+	needs := openSystemNeeds(name, report)
+	defer needs.stop()
+	h, err := holder.New(holder.Options{Leases: leases, Resource: name, Idle: needs.idle(*idle, report), Wait: *wait, KeepLoaded: true,
 		InFlight: relay.InFlight, OnError: report, Label: func(string) string { return pkg.Name() },
 		// A launch leases at least what it measured at its last load
 		// (resource RES-L9): the stated amount covers its weights alone.
@@ -288,6 +291,10 @@ func runServePackage(args []string, stdout, stderr io.Writer, getenv func(string
 		defer close(holderDone)
 		h.Run(ctx)
 	}()
+	needsCtx, stopNeeds := context.WithCancel(ctx)
+	needsDone := make(chan struct{})
+	go func() { defer close(needsDone); needs.watch(needsCtx, h.YieldIdleWhile) }()
+	defer func() { stopNeeds(); <-needsDone }()
 	//unchecked: CLI output
 	fmt.Fprintf(stdout, "modelhostd serving %v of the engine package %s on %s\n", pkg.Contracts(), pkg.Name(), address)
 	serveErr := relay.Serve(ctx)

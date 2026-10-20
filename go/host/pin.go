@@ -242,6 +242,45 @@ func EngineRecord(stateDir string, pin EnginePin) string {
 	return filepath.Join(stateDir, "engine-llama.cpp-"+pin.Release+".files")
 }
 
+// installedEngines are the llama.cpp builds a saved chat state may belong
+// to: each engine folder record in the provider state folders beside the
+// one holding record, this provider's own engine record, whose folder still
+// holds program, named as Engine.promptEngine names a build.
+func installedEngines(record, program string) []string {
+	if record == "" {
+		return nil
+	}
+	providers := filepath.Dir(filepath.Dir(record))
+	folders, err := os.ReadDir(providers)
+	if err != nil {
+		return nil
+	}
+	var builds []string
+	for _, folder := range folders {
+		if !folder.IsDir() {
+			continue
+		}
+		records, err := os.ReadDir(filepath.Join(providers, folder.Name()))
+		if err != nil {
+			continue
+		}
+		for _, r := range records {
+			release, ok := strings.CutPrefix(r.Name(), "engine-llama.cpp-")
+			if release, ok = strings.CutSuffix(release, ".files"); !ok || release == "" {
+				continue
+			}
+			root, sha, ok := programfiles.RecordedFile(filepath.Join(providers, folder.Name(), r.Name()), program)
+			if !ok {
+				continue
+			}
+			if info, err := os.Stat(filepath.Join(root, program)); err == nil && info.Mode().IsRegular() {
+				builds = append(builds, engineBuild(release, sha))
+			}
+		}
+	}
+	return builds
+}
+
 // CheckEngine proves program's folder against this platform's pinned release
 // the way a call does before its lease, writes record and releases the
 // folder. A configuring command uses it so an unpinned engine is refused

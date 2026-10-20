@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strconv"
 	"sync"
-	"time"
 
 	modelservice "github.com/openabstractions/abstraction-model/go/service"
 )
@@ -42,24 +41,6 @@ type engineProfile struct {
 	// the engine's automatic slots and no context plan applies.
 	SlotContext     string               `json:"slot_context"`
 	RequestSettings requestSettingsByUse `json:"request_settings"`
-	// IdleMinutes is how long a resident of this family stays loaded after
-	// its last use (MODELHOST-H8). Zero keeps the declared --idle.
-	IdleMinutes int `json:"idle_minutes"`
-	// AnswerReserveTokens is the least of a request's output limit a
-	// thinking model keeps for its answer; see reserveAnswer. Zero leaves
-	// reasoning unbounded within the limit.
-	AnswerReserveTokens int `json:"answer_reserve_tokens"`
-	// ReasoningBudgetMessage closes reasoning that the reserve cut short.
-	// llama.cpp writes it into the reasoning before the end-of-thinking tag,
-	// so the model starts its answer rather than finishing the cut thought
-	// in the answer text. A profile with a reserve names one.
-	ReasoningBudgetMessage string `json:"reasoning_budget_message"`
-	// ReasoningBudgets is the reasoning budget in tokens of each effort
-	// word (low, medium, high), and DefaultReasoningEffort the word a
-	// request that names none gets; see reserveAnswer. A profile with a
-	// reserve names both, and reasoning stays bounded.
-	ReasoningBudgets       map[string]int `json:"reasoning_budgets"`
-	DefaultReasoningEffort string         `json:"default_reasoning_effort"`
 	// PrefillShareTokens is --prefill-share for a launch with more than one
 	// slot: the prompt tokens one slot reads in an engine step that also
 	// decodes another slot's reply. Zero leaves a prompt the whole batch.
@@ -88,15 +69,8 @@ var engineProfiles = func() map[string]engineProfile {
 		if p.RAMMiB <= 0 || p.RAMMiB > 1<<20 || p.RAMMinMiB < 0 || p.RAMMinMiB > p.RAMMiB || p.Checkpoints <= 0 || p.Checkpoints > 256 ||
 			p.CheckpointMiB <= 0 || p.CheckpointMiB > 1<<20 || p.CheckpointBytesPerToken < 0 || p.CheckpointBytesPerToken > 1<<20 ||
 			p.CheckpointCapMiB < 0 || p.CheckpointCapMiB > 1<<20 || p.CheckpointBytesPerToken > 0 && p.CheckpointCapMiB < p.CheckpointMiB || p.AutoSlots <= 0 || (p.SlotContext != "" && p.SlotContext != slotContextDivided) ||
-			p.IdleMinutes < 0 || p.IdleMinutes > 24*60 || p.AnswerReserveTokens < 0 || p.AnswerReserveTokens > 1<<20 ||
-			p.AnswerReserveTokens > 0 && p.ReasoningBudgetMessage == "" || len(p.ReasoningBudgetMessage) > 1024 ||
-			p.AnswerReserveTokens > 0 && p.ReasoningBudgets[p.DefaultReasoningEffort] <= 0 || p.PrefillShareTokens < 0 || p.PrefillShareTokens > 1<<16 {
+			p.PrefillShareTokens < 0 || p.PrefillShareTokens > 1<<16 {
 			panic("modelhost: unbounded engine profile")
-		}
-		for effort, budget := range p.ReasoningBudgets {
-			if effort == "" || effort == "none" || budget <= 0 || budget > 1<<20 {
-				panic("modelhost: unbounded engine profile")
-			}
 		}
 	}
 	return profiles
@@ -160,9 +134,7 @@ func profileCache(family string, configured []string, resident int) engineCache 
 			slots = p.AutoSlots
 		}
 	}
-	c := engineCache{ramMiB: p.RAMMiB, checkpoints: p.Checkpoints, requestSettings: p.RequestSettings,
-		idle: time.Duration(p.IdleMinutes) * time.Minute, answerReserve: answerReserve{tokens: p.AnswerReserveTokens, message: p.ReasoningBudgetMessage,
-			budgets: p.ReasoningBudgets, effort: p.DefaultReasoningEffort}}
+	c := engineCache{ramMiB: p.RAMMiB, checkpoints: p.Checkpoints, requestSettings: p.RequestSettings}
 	// A divided slot holds its share of --ctx-size; an automatic or unified
 	// slot may grow to the whole window.
 	if p.SlotContext == slotContextDivided && divided {
@@ -215,11 +187,7 @@ type engineCache struct {
 	// argument pair. The explicit private recipe's slots field stays separate.
 	residentSlots   int
 	requestSettings requestSettingsByUse
-	answerReserve   answerReserve
 	slotPath        string
-	// idle is the family's own idle time, zero for the declared --idle
-	// (MODELHOST-H8).
-	idle time.Duration
 	// prefillShare is the profile's prefill_share_tokens for a launch with
 	// more than one slot, zero otherwise.
 	prefillShare int

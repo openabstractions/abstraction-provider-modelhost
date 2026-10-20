@@ -92,16 +92,26 @@ func (e Engine) promptsFor(args []string, launchDir string) *enginePrompts {
 		e.record("prompt cache", slog.String("result", "off"), slog.String("error", err.Error()))
 		return nil
 	}
+	slices.Sort(layout)
+	return &enginePrompts{store: e.prompts, staging: staging, model: e.promptModel,
+		engine: e.promptEngine(), layout: strings.Join(layout, " "), draft: sidecar}
+}
+
+// promptEngine is the engine build every envelope of this engine binds: its
+// release and its program's digest. Another build reads none of them.
+func (e Engine) promptEngine() string {
 	program := ""
 	for _, f := range e.Pin.Files {
 		if f.Path == e.Pin.Program {
 			program = f.SHA256
 		}
 	}
-	slices.Sort(layout)
-	return &enginePrompts{store: e.prompts, staging: staging, model: e.promptModel,
-		engine: e.Pin.Release + ":" + program, layout: strings.Join(layout, " "), draft: sidecar}
+	return engineBuild(e.Pin.Release, program)
 }
+
+// engineBuild names an engine build by its release and its program's
+// SHA-256.
+func engineBuild(release, programSHA string) string { return release + ":" + programSHA }
 
 func (p *enginePrompts) key(kind, partition, scope, prefix string) promptKey {
 	return promptKey{Kind: kind, Partition: partition, Scope: scope, Prefix: prefix, Model: p.model, Engine: p.engine, Layout: p.layout}
@@ -160,10 +170,11 @@ func (h *Host) restorePrompt(ctx context.Context, base string, p *enginePrompts,
 	return err == nil
 }
 
-// savePrompt has the engine at base save slot and seals it as key.
-func (h *Host) savePrompt(ctx context.Context, base string, p *enginePrompts, slot int, key promptKey) {
-	if p.store.off.Load() || p.store.refused.Load() {
-		return
+// savePrompt has the engine at base save slot and seals it as key, once
+// the store made room for it. It reports whether the state is kept.
+func (h *Host) savePrompt(ctx context.Context, base string, p *enginePrompts, slot int, key promptKey) bool {
+	if p.store.off.Load() || p.store.refused.Load() || !p.store.reserve(key) {
+		return false
 	}
 	started := time.Now()
 	name := slotFile("s", slot)
@@ -178,9 +189,10 @@ func (h *Host) savePrompt(ctx context.Context, base string, p *enginePrompts, sl
 		err = p.store.seal(ctx, key, p.files(name))
 	}
 	if errors.Is(err, errPromptRefused) {
-		return
+		return false
 	}
 	h.recordPrompt("save", key, slot, started, err)
+	return err == nil
 }
 
 func (h *Host) recordPrompt(action string, key promptKey, slot int, started time.Time, err error) {
@@ -196,14 +208,37 @@ func (h *Host) recordPrompt(action string, key promptKey, slot int, started time
 }
 
 // saveConversations saves every resident conversation of p that allowed
-// retention, before p stops. It runs while the engine still serves and
-// ends with the engine.
+// retention, before p stops. It runs while
+// the engine still serves and ends with the engine.
 func (h *Host) saveConversations(host string, p *Process) {
 	if p == nil || p.prompts == nil || p.cacheSlots == nil {
 		return
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := p.serving()
 	defer cancel()
+	for _, held := range p.cacheSlots.persisted() {
+		if ctx.Err() != nil {
+			return
+		}
+		h.saveConversation(ctx, host, p, held)
+	}
+}
+
+// saveConversation saves one conversation p holds and marks it saved. A
+// conversation whose last turn the store still keeps is not written again.
+func (h *Host) saveConversation(ctx context.Context, host string, p *Process, held heldConversation) {
+	key := p.prompts.key("conversation", held.partition, held.scope, "")
+	if held.saved && p.prompts.store.holds(key) {
+		return
+	}
+	if h.savePrompt(ctx, "http://"+host, p.prompts, held.id, key) {
+		p.cacheSlots.markSaved(held)
+	}
+}
+
+// serving is a context that ends when the engine p exits.
+func (p *Process) serving() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
 		select {
 		case <-p.exited:
@@ -211,12 +246,7 @@ func (h *Host) saveConversations(host string, p *Process) {
 		case <-ctx.Done():
 		}
 	}()
-	for _, held := range p.cacheSlots.persisted() {
-		if ctx.Err() != nil {
-			return
-		}
-		h.savePrompt(ctx, "http://"+host, p.prompts, held.id, p.prompts.key("conversation", held.partition, held.scope, ""))
-	}
+	return ctx, cancel
 }
 
 // keptPrefix is a preload's persisted prefix on engine p at base, nil when
