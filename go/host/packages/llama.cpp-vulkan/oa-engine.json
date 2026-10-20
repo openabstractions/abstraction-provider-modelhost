@@ -1,6 +1,6 @@
 {
   "name": "llama.cpp-vulkan",
-  "version": "b13171-oa.1",
+  "version": "b13171-oa.3",
   "publisher": "OpenAbstractions",
   "serves": [
     "abstraction.inference/chat@1",
@@ -21,78 +21,78 @@
       "files": [
         {
           "path": "ggml-base.dll",
-          "size": 731136,
-          "sha256": "620526ba6ba77e3f49b679eef012989eadf7372d93d6d7ba68dddcb5a7e69832"
+          "size": 731648,
+          "sha256": "e3bcedc1018964001734dcad8ad1886e1b79a5e9e69582f535f40e43ff580ce3"
         },
         {
           "path": "ggml-cpu-alderlake.dll",
           "size": 1158144,
-          "sha256": "e38cfd9329fb7e2846f876cfe223b06dc34b31a7f61e0cf19cf7c40c573aa922"
+          "sha256": "ca36915120821f0c383b0d6736f5b0ca127f41249a4e8ce64957edce817876ba"
         },
         {
           "path": "ggml-cpu-cannonlake.dll",
           "size": 1289216,
-          "sha256": "c8b1726021b78d77d69cdd9de6ddcbc005998d8fbc81beb09044db13578ba10a"
+          "sha256": "2187f6415ab3f29d1e1a6823cec935966ea5a99cac1c497395d65784e5b33439"
         },
         {
           "path": "ggml-cpu-cascadelake.dll",
           "size": 1301504,
-          "sha256": "6b60e8502272bbf0c9fe7bdb382c03870c7bc63836501db3f077d07e419607df"
+          "sha256": "e53c7e1522a84669c7a0275ffde8216279de0d4eaf3f034b0a278d5ac660bea0"
         },
         {
           "path": "ggml-cpu-haswell.dll",
           "size": 1160192,
-          "sha256": "ef20800cff867ef0b973d166dc501f4db41cbf0f3f3983bf150642c50e04b8bb"
+          "sha256": "523e9faabd48079fb334f01872f9d2e722a6ec7e2b75167e399969f56ac7201a"
         },
         {
           "path": "ggml-cpu-icelake.dll",
           "size": 1301504,
-          "sha256": "6cf4b60cf2de5bade460a051d8a24e3e4f1557507a76d98aa09c81a86f469f73"
+          "sha256": "001a921f7eef2737667df5f39c96998979592d5c5603787205b379ccebbbb7ac"
         },
         {
           "path": "ggml-cpu-sandybridge.dll",
           "size": 1155072,
-          "sha256": "e51b7477341db2137de91d6206643aff871d149e8a4e27f9b16baec47f7a73e8"
+          "sha256": "046c1fc3f1b27882a6372633d3ac2f61c53d9ca85e8924cbf0f4a945231f0e45"
         },
         {
           "path": "ggml-cpu-skylakex.dll",
           "size": 1289216,
-          "sha256": "c7fae48c5e3666ecbd69ea10a49a520f00222262e829172293f70bef53865d93"
+          "sha256": "5bf6ea7d65766a5c1662df3ac09913dc00702626589bca47091a0a7e20039cd1"
         },
         {
           "path": "ggml-cpu-sse42.dll",
           "size": 903680,
-          "sha256": "854cfdd8d914a14670fb60734e29b5d309db5f43c6233c48211920667f8086c7"
+          "sha256": "44b6386bd9a1d3d19900720ce009e1f4cf1a62ff91f38b3c08d5d8f4d91250a4"
         },
         {
           "path": "ggml-cpu-x64.dll",
           "size": 908288,
-          "sha256": "3bc81e9675b14cb73d0876a9c4a3c4c3806bc9704bb91f538a8e22b77c517dee"
+          "sha256": "8df678351f790deaf53341539c9d9f814be0d0486899707ee56cbb2d482efb60"
         },
         {
           "path": "ggml-vulkan.dll",
-          "size": 44164096,
-          "sha256": "09abe3c644d251d297a100b0d1a45133458ed09e524be7ccdc3bd75f6796ab03"
+          "size": 44168192,
+          "sha256": "ae98036df248c5e72c8f7b12cfab31532f8f84c0371663e915ca072356b0e3b0"
         },
         {
           "path": "ggml.dll",
           "size": 61952,
-          "sha256": "7c71844c209a31309b57ab9fe62c79f0dcd65e238121a8ed5e77894e6910e5b7"
+          "sha256": "c7ba8bdb1be5dce17e30c274361c6f6d68b0111f67c4183f49bbc6e34b391884"
         },
         {
           "path": "llama-common.dll",
-          "size": 9764352,
-          "sha256": "6656415917abe9a192ece6418ce2d27b38a056969d6081f28f1967b9e88cefd7"
+          "size": 9765376,
+          "sha256": "53797673f3884a4128c2904d91f793ccf27590277641f9f26793ff018155fc42"
         },
         {
           "path": "llama-server-impl.dll",
           "size": 4440064,
-          "sha256": "590410e494d10cae0056a734a2811baadb1f56c4a18ae142bd5eab8c30e63910"
+          "sha256": "7ffeb72a03acbcc1f199f34d5877d615abe45d5c3af3f16bfb486c91accde9c1"
         },
         {
           "path": "llama-server.exe",
           "size": 10752,
-          "sha256": "fca9a4bbd799298ec951789a663628ffd904868b25bb04cf0b1805a19aa5e5ac"
+          "sha256": "dbba4f1e65fa59e0f58b2318fcaedeaa8a38c8b689a8c63f38c512b27caf2b49"
         },
         {
           "path": "llama.cpp.txt",
@@ -101,13 +101,13 @@
         },
         {
           "path": "llama.dll",
-          "size": 3664384,
-          "sha256": "59dd7fdf9ef523349e663d592a053cb11f73bb5f2a3534a709094c25ae69a367"
+          "size": 3670528,
+          "sha256": "067634c26746bac3fc81910107113c788b6e38eb0f0cd7600a20eecdbf06746f"
         },
         {
           "path": "mtmd.dll",
           "size": 3963904,
-          "sha256": "f5aada5851d79f50bd50f3edff3f7e989cc1af135fb1d675ceb9641a22c484b6"
+          "sha256": "dc71edda27f703c78b2be99e5ba08a5158c57fc6e26f729232391e84a53a9872"
         }
       ],
       "runtime": {
@@ -133,15 +133,15 @@
         ]
       },
       "archive": {
-        "name": "llama-b13171-oa.1-build-win-vulkan-x64.zip",
-        "size": 77270538,
-        "sha256": "1753989d29bcd7757e3ee8a09f8fdd3c101ba5b53c57286d0435b3f7234547f6",
+        "name": "llama-b13171-oa.3-build-win-vulkan-x64.zip",
+        "size": 77282314,
+        "sha256": "dd541d7634f671f7df991dc07e828c121aec580dd258a842ef217873939f7e90",
         "source_commit": "88405c1afe4557e6e90e078650d94d61a3a568aa"
       },
       "bundle": {
-        "name": "llama-b13171-oa.1-win-vulkan-x64.zip",
-        "size": 78143098,
-        "sha256": "712c1947f4ef41ffcc743e1b63d3eae687946065fd6f3035abf341824dde7309"
+        "name": "llama-b13171-oa.3-win-vulkan-x64.zip",
+        "size": 78154874,
+        "sha256": "ccfc1f829831cfadf9bbd2558efc2eb83c621250b600da96df10a815f86199b7"
       },
       "review": "research/security-reviews/llama.cpp-b13171-win-vulkan-x64.md"
     },
@@ -186,6 +186,7 @@
       "loans": [
         "device:vk_nt",
         "mapping",
+        "promise",
         "path"
       ]
     },
@@ -207,6 +208,7 @@
     }
   },
   "profile": {
+    "lazy_loan": "windows-x64",
     "prefill_share": true,
     "slot_state": "target+draft-inline"
   }

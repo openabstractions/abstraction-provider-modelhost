@@ -214,11 +214,11 @@ func TestTheEngineRunsInItsProvenFolder(t *testing.T) {
 // other platform launches an engine.
 func TestThePinnedReleaseIsTheReviewedB13122(t *testing.T) {
 	pin, ok := PinnedEngine("windows", "amd64")
-	if !ok || pin.Release != "b13171-oa.1" {
+	if !ok || pin.Release != "b13171-oa.3" {
 		t.Fatalf("windows/amd64 pin = %+v, %v", pin.Release, ok)
 	}
 	linux, ok := PinnedEngine("linux", "amd64")
-	if !ok || linux.Release != "b13171-oa.1" || linux.Review != "research/security-reviews/llama.cpp-b13171-linux-cpu-x64.md" {
+	if !ok || linux.Release != "b13171-oa.3" || linux.Review != "research/security-reviews/llama.cpp-b13171-linux-cpu-x64.md" {
 		t.Fatalf("linux/amd64 pin = %+v, %v", linux.Release, ok)
 	}
 	if err := linux.valid(); err != nil {
@@ -234,7 +234,7 @@ func TestThePinnedReleaseIsTheReviewedB13122(t *testing.T) {
 	}
 	// The archive is OA's build ZIP: the programs, libraries and licence text
 	// its build recipe names (testdata/pinned-build.json), and nothing else.
-	if pin.Archive != "llama-b13171-oa.1-build-win-vulkan-x64.zip" || pin.ArchiveURL != "" || pin.ArchiveSize <= 0 {
+	if pin.Archive != "llama-b13171-oa.3-build-win-vulkan-x64.zip" || pin.ArchiveURL != "" || pin.ArchiveSize <= 0 {
 		t.Fatalf("archive pin %s %q %d", pin.Archive, pin.ArchiveURL, pin.ArchiveSize)
 	}
 	raw, err := os.ReadFile(filepath.Join("testdata", "pinned-build.json"))

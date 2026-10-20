@@ -117,6 +117,12 @@ func (g mediaGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	var release func(bool)
 	prefill := false
+	// A call that begins while its engine's proof is pending holds its
+	// terminal state until the proof settles.
+	var proof *loanEnded
+	if h, ok := g.engines.(*Host); ok && req.Method == http.MethodPost && req.URL != nil && req.Context().Value(warmRequest{}) == nil && heldTerminal(req.URL.Path) {
+		proof = h.proofFor(req.URL.Host)
+	}
 	if h, ok := g.engines.(*Host); ok && req.Method == http.MethodPost && req.URL != nil {
 		checked := raw
 		raw, release, err = h.prepareCacheRequest(req.Context(), req.URL.Host, req.URL.Path, raw)
@@ -168,6 +174,9 @@ func (g mediaGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	out.ContentLength = int64(len(raw))
 	out.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(raw)), nil }
 	response, err := g.next.RoundTrip(g.keyed(out, req))
+	if err == nil && response != nil && proof != nil {
+		response.Body = newProofBody(response.Body, req.Context(), proof, response.Header.Get("Content-Type"))
+	}
 	if err == nil && response != nil && release != nil {
 		response.Body = &cacheResponseBody{ReadCloser: response.Body, release: release, complete: response.StatusCode >= 200 && response.StatusCode < 300, ctx: req.Context()}
 		release = nil

@@ -21,45 +21,7 @@ import (
 // inline_limit travels on the texts stream, and text, reasoning and a tool
 // call come back as chat@3 events.
 func TestChatService(t *testing.T) {
-	cxx := os.Getenv("CXX")
-	if cxx == "" {
-		cxx, _ = exec.LookPath("g++")
-	}
-	if cxx == "" {
-		t.Skip("C++ unavailable")
-	}
-	flat, err := filepath.Abs(privateInput(t, "../../.."))
-	if err != nil {
-		t.Fatal(err)
-	}
-	program := filepath.Join(t.TempDir(), "chatengine")
-	if runtime.GOOS == "windows" {
-		program += ".exe"
-	}
-	args := []string{"-std=c++17", "-O1", "-Wall", "-Wextra", "-pthread", "-o", program, "testdata/chatengine/main.cpp"}
-	if runtime.GOOS == "windows" {
-		args = append(args, "-static")
-	}
-	for _, dir := range []string{"abstraction-provider-kit/cpp", "abstraction-identity/cpp", "abstraction-inference/cpp", "abstraction-storage/cpp", "abstraction-rights/cpp", "abstraction-provider-kit/go/modelbytes"} {
-		args = append(args, "-I", filepath.Join(flat, dir))
-	}
-	if out, err := exec.Command(cxx, args...).CombinedOutput(); err != nil {
-		t.Fatalf("%v\n%s", err, out)
-	}
-	h, err := enginechannel.NewHandoff()
-	if err != nil {
-		t.Fatal(err)
-	}
-	p, err := engineproc.Start(engineproc.Spec{Program: program, Env: append(os.Environ(), h.Environment()...), Inherit: h.Inherit(), Files: h.Files(), Engine: "chat"})
-	if herr := h.Handed(); err != nil || herr != nil {
-		t.Fatal(err, herr)
-	}
-	ch := h.Channel(enginechannel.Options{})
-	t.Cleanup(func() {
-		//unchecked: the engine's exit is what the cleanup waits for
-		_ = ch.Close()
-		<-p.Exited()
-	})
+	ch := chatEngineChannel(t)
 	ctx := t.Context()
 	if _, err := ch.Ready(ctx); err != nil {
 		t.Fatal(err)
@@ -123,4 +85,50 @@ func TestChatService(t *testing.T) {
 	if text != "café 100000" || reasoning != "thinking" || call != "c1 look {}" || events[len(events)-1].Kind != wire.ChatEventKindEnd {
 		t.Fatalf("text %q reasoning %q call %q, %d events", text, reasoning, call, len(events))
 	}
+}
+
+// chatEngineChannel builds the C++ chat engine on the SDK, starts it and
+// answers its channel; the engine exits when the test ends.
+func chatEngineChannel(t *testing.T) *enginechannel.Channel {
+	t.Helper()
+	cxx := os.Getenv("CXX")
+	if cxx == "" {
+		cxx, _ = exec.LookPath("g++")
+	}
+	if cxx == "" {
+		t.Skip("C++ unavailable")
+	}
+	flat, err := filepath.Abs(privateInput(t, "../../.."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	program := filepath.Join(t.TempDir(), "chatengine")
+	if runtime.GOOS == "windows" {
+		program += ".exe"
+	}
+	args := []string{"-std=c++17", "-O1", "-Wall", "-Wextra", "-pthread", "-o", program, "testdata/chatengine/main.cpp"}
+	if runtime.GOOS == "windows" {
+		args = append(args, "-static")
+	}
+	for _, dir := range []string{"abstraction-provider-kit/cpp", "abstraction-identity/cpp", "abstraction-inference/cpp", "abstraction-storage/cpp", "abstraction-rights/cpp", "abstraction-provider-kit/go/modelbytes"} {
+		args = append(args, "-I", filepath.Join(flat, dir))
+	}
+	if out, err := exec.Command(cxx, args...).CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	h, err := enginechannel.NewHandoff()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := engineproc.Start(engineproc.Spec{Program: program, Env: append(os.Environ(), h.Environment()...), Inherit: h.Inherit(), Files: h.Files(), Engine: "chat"})
+	if herr := h.Handed(); err != nil || herr != nil {
+		t.Fatal(err, herr)
+	}
+	ch := h.Channel(enginechannel.Options{})
+	t.Cleanup(func() {
+		//unchecked: the engine's exit is what the cleanup waits for
+		_ = ch.Close()
+		<-p.Exited()
+	})
+	return ch
 }

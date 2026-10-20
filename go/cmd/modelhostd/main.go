@@ -68,10 +68,10 @@ unchanged while the engine runs. Without --engine, when the path names no
 file, and when the folder differs from the pin in any file, every call is
 refused engine:none.
 
-The pinned release on Windows x64 is OA's llama.cpp build b13171-oa.1, Vulkan:
+The pinned release on Windows x64 is OA's llama.cpp build b13171-oa.3, Vulkan:
   source   llama.cpp b13171, commit 88405c1afe4557e6e90e078650d94d61a3a568aa,
            with adopters/llamacpp/oa-native.patch
-  archive  the build ZIP llama-b13171-oa.1-build-win-vulkan-x64.zip
+  archive  the build ZIP llama-b13171-oa.3-build-win-vulkan-x64.zip
   bundle   reduced ZIP with exactly the reviewed files of that build and
            3 app-local Microsoft Visual C++ runtime files; see
            modelhostd engine pin --json for its name, size and SHA-256
@@ -332,6 +332,10 @@ func main() {
 	// and reads it after an exit (logging LOG-S18).
 	//unchecked: crash capture is diagnostics; the provider runs without it
 	_ = crashoutput.CrashOutputFromEnvironment()
+	// The engine's memory is the resource service's to account for, and
+	// unloading or cancelling is how it is freed: this host keeps its places
+	// and admits no call by OS memory pressure.
+	listen.IgnoreMemoryPressure()
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr, os.Getenv))
 }
 
@@ -823,6 +827,7 @@ func runServeMode(args []string, stdout, stderr io.Writer, getenv func(string) s
 		promptCache = promptCacheDir(stderr)
 	}
 	model, err := host.New(host.Options{
+		BeforeLoad:  needs.beforeLoad,
 		KeyWrap:     keyWrapper,
 		PromptCache: promptCache,
 		Models:      allowed,
@@ -941,7 +946,7 @@ func runServeMode(args []string, stdout, stderr io.Writer, getenv func(string) s
 	done := make(chan struct{})
 	go func() { defer close(done); model.Run(ctx) }()
 	needsDone := make(chan struct{})
-	go func() { defer close(needsDone); needs.watch(ctx, model.YieldToSystem) }()
+	go func() { defer close(needsDone); needs.watch(ctx, model.YieldToSystem, model.YieldQuietToSystem) }()
 	defer func() { stop(); <-needsDone }()
 	if settings != nil {
 		contextDone := make(chan struct{})

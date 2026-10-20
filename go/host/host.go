@@ -90,6 +90,10 @@ type Options struct {
 	// OnEngineExit, when set, receives every engine's exit record, of
 	// every kind, once its process tree has ended (MODELHOST-E1).
 	OnEngineExit func(EngineExit)
+	// BeforeLoad, when set, hears each new load before the holder leases
+	// its memory. It must return at once. The provider reads the system's
+	// memory level there.
+	BeforeLoad func(model string)
 	// Video, when set, adds the video engine kind: one sd-server serving
 	// video@1 for Video.Model (CONTRACT.md MODELHOST-V1..V9).
 	Video *VideoOptions
@@ -155,6 +159,10 @@ type Host struct {
 	// (MODELHOST-L7, MODELHOST-L8).
 	engineMu sync.Mutex
 	engines  map[string]*Process
+	// loans holds each running engine's loan end by the same host name,
+	// written with engines; a request reads it without waiting on engineMu.
+	loanMu sync.Mutex
+	loans  map[string]*loanEnded
 	// video is the video engine kind, or nil.
 	video *videoHost
 	// context holds each loaded model's context plan, the families whose
@@ -216,7 +224,77 @@ func (h *Host) setEngine(name string, p *Process) {
 	h.engineMu.Lock()
 	defer h.engineMu.Unlock()
 	h.engines[h.hosts[name]] = p
+	h.setLoan(h.hosts[name], p)
 	h.warm.engineChanged(h.hosts[name])
+	if p.loan != nil && p.loan.ended != nil {
+		go h.stopEndedWhenIdle(name, p)
+	}
+}
+
+// loanEndState loads the ended flag of name's running engine's loan, and
+// whether a proof of that loan failed: memory only, never a wait on the
+// lender.
+func (h *Host) loanEndState(name string) (ended, failed bool) {
+	h.loanMu.Lock()
+	e := h.loans[h.hosts[name]]
+	h.loanMu.Unlock()
+	return e.Ended(), e.failedNow()
+}
+
+// setLoan records the loan end of p, the engine now at host; an engine
+// without a loan leaves none.
+func (h *Host) setLoan(host string, p *Process) {
+	h.loanMu.Lock()
+	defer h.loanMu.Unlock()
+	if p != nil && p.loan != nil && p.loan.ended != nil {
+		h.loans[host] = p.loan.ended
+		return
+	}
+	delete(h.loans, host)
+}
+
+// stopEndedWhenIdle stops p, name's engine, at its request boundary once
+// its lender ends its loan: at once when no request runs on it, and
+// otherwise when its running requests end, while p is still name's engine.
+// A request that arrives first stops it itself (ensureShared).
+func (h *Host) stopEndedWhenIdle(name string, p *Process) {
+	select {
+	case <-p.loan.ended.Fired():
+	case <-p.exited:
+		return
+	}
+	current := func() bool {
+		h.engineMu.Lock()
+		defer h.engineMu.Unlock()
+		return h.engines[h.hosts[name]] == p
+	}
+	if p.loan.ended.failedNow() {
+		// A failed proof stops the engine at once: its calls end failed,
+		// and nothing computed from the part stays, in memory or saved.
+		// The next call loads the model again.
+		if current() {
+			h.resources.Unload(name, "the proof of a part its model read failed")
+		}
+		if p.prompts != nil {
+			p.prompts.store.drop(p.prompts.model, p.prompts.engine)
+		}
+		return
+	}
+	if current() {
+		h.resources.UnloadIdleWhile(name, "its lender ended its loan", current)
+	}
+}
+
+// proofFor is the loan proof of the engine at host when a call that begins
+// now reads a part whose proof is pending, else nil.
+func (h *Host) proofFor(host string) *loanEnded {
+	h.engineMu.Lock()
+	p := h.engines[host]
+	h.engineMu.Unlock()
+	if p == nil || p.loan == nil || !p.loan.ended.pending() {
+		return nil
+	}
+	return p.loan.ended
 }
 
 // dropEngine forgets p once p is confirmed gone; a later launch for the same
@@ -227,6 +305,7 @@ func (h *Host) dropEngine(p *Process) {
 	for host, running := range h.engines {
 		if running == p {
 			delete(h.engines, host)
+			h.setLoan(host, nil)
 			h.warm.engineChanged(host)
 		}
 	}
@@ -371,6 +450,16 @@ func newHost(options Options, diagnostics func(string) (slog.Handler, func())) (
 			options.Video.Engine.deviceLost = lost("sd-server")
 		}
 	}
+	if before := options.BeforeLoad; before != nil {
+		gate := admit
+		admit = func(ctx context.Context, name string) error {
+			before(name)
+			if gate == nil {
+				return nil
+			}
+			return gate(ctx, name)
+		}
+	}
 	var h *Host
 	// The holder's lease service notes each engine's lease, which the
 	// engine's borrow names (STO-N8, KIT-MR14).
@@ -410,7 +499,7 @@ func newHost(options Options, diagnostics func(string) (slog.Handler, func())) (
 	}
 	handler, closeDiagnostics := diagnostics("modelhostd")
 	h = &Host{options: options, notes: notes, allow: map[string]Model{},
-		bases: map[string]string{}, hosts: map[string]string{}, resources: r, engines: map[string]*Process{},
+		bases: map[string]string{}, hosts: map[string]string{}, resources: r, engines: map[string]*Process{}, loans: map[string]*loanEnded{},
 		watch: socketWatch, warm: newWarmer(), loadLogger: slog.New(handler), loadLogClose: closeDiagnostics}
 	// Each engine line becomes a record of this provider (KIT-P2).
 	h.options.Engine.logger = h.loadLogger
@@ -703,8 +792,9 @@ func (o *ownedProcess) Alive() bool {
 }
 
 func (o *ownedProcess) Stop() bool {
-	// Resident conversations are kept while the engine still serves them.
-	if o.Alive() {
+	// Resident conversations are kept while the engine still serves them,
+	// once the bytes they were computed from are proven.
+	if o.Alive() && (o.process.loan == nil || !o.process.loan.ended.pending()) {
 		o.host.saveConversations(o.host.hosts[o.name], o.process)
 	}
 	deadline := time.Now().Add(stopWithin)
@@ -739,6 +829,13 @@ func (h *Host) Unload(name, why string) { h.resources.Unload(name, why) }
 // use stops when its calls end, if still reports the need standing then.
 func (h *Host) YieldToSystem(cause string, still func() bool) []string {
 	return h.resources.YieldIdleWhile(cause, still)
+}
+
+// YieldQuietToSystem stops every resident engine no call runs on or waits
+// for, each saving its conversations first, and marks nothing for later:
+// an engine in use stays loaded after its calls end.
+func (h *Host) YieldQuietToSystem(cause string) []string {
+	return h.resources.YieldQuiet(cause)
 }
 
 func (h *Host) Run(ctx context.Context) {

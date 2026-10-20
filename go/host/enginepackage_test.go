@@ -59,11 +59,24 @@ func packageFiles(files []programfiles.File) []engine.PackageFile {
 // the 21 stable-diffusion.cpp files, taking none.
 func TestBundledPackagesGiveTheReviewedPins(t *testing.T) {
 	chat := reviewedChatPin()
-	if chat.Release != "b13171-oa.1" || chat.Program != "llama-server.exe" || len(chat.Files) != 18 || len(chat.Runtime.Files) != 3 ||
-		chat.Archive != "llama-b13171-oa.1-build-win-vulkan-x64.zip" || chat.ArchiveURL != "" ||
-		chat.SourceCommit != "88405c1afe4557e6e90e078650d94d61a3a568aa" || chat.Bundle.Name != "llama-b13171-oa.1-win-vulkan-x64.zip" ||
+	if chat.Release != "b13171-oa.3" || chat.Program != "llama-server.exe" || len(chat.Files) != 18 || len(chat.Runtime.Files) != 3 ||
+		chat.Archive != "llama-b13171-oa.3-build-win-vulkan-x64.zip" || chat.ArchiveURL != "" ||
+		chat.SourceCommit != "88405c1afe4557e6e90e078650d94d61a3a568aa" || chat.Bundle.Name != "llama-b13171-oa.3-win-vulkan-x64.zip" ||
 		chat.Review != "research/security-reviews/llama.cpp-b13171-win-vulkan-x64.md" || len(chat.Excluded) != 0 || !chat.Loans {
 		t.Fatalf("chat pin %+v", chat)
+	}
+	// b13171-oa.2 and later read a lazily read table from a lent model (the loan
+	// fuzz suite's --lazy-mode cases); oa.1 ended after loading one.
+	if !chat.LazyLoan {
+		t.Fatal("the chat package does not state lazy_loan for windows-x64")
+	}
+	// b13171-oa.3 waits on a promised weights part's ready pipe.
+	if !chat.Promise {
+		t.Fatal("the chat package's weights part does not take the promise loan")
+	}
+	// The Linux ZIP is still the b13171-oa.1 build.
+	if linux, ok := PinnedEngine("linux", "amd64"); !ok || linux.LazyLoan {
+		t.Fatalf("the linux build states lazy_loan: %v %v", linux.LazyLoan, ok)
 	}
 	if got := bundledPackage()[chatPackage].Profile["slot_state"]; string(got) != `"target+draft-inline"` {
 		t.Fatalf("chat package slot_state %s", got)
@@ -75,7 +88,7 @@ func TestBundledPackagesGiveTheReviewedPins(t *testing.T) {
 		t.Fatalf("video pin %+v", video)
 	}
 	linux, ok := PinnedEngine("linux", "amd64")
-	if !ok || linux.Release != "b13171-oa.1" || linux.Program != "llama-server" || len(linux.Files) != 2 ||
+	if !ok || linux.Release != "b13171-oa.3" || linux.Program != "llama-server" || len(linux.Files) != 2 ||
 		linux.Bundle.Name != "llama-b13171-oa.1-linux-cpu-x64.zip" || linux.Review != "research/security-reviews/llama.cpp-b13171-linux-cpu-x64.md" {
 		t.Fatalf("linux chat pin %+v, %v", linux, ok)
 	}
@@ -121,7 +134,7 @@ func TestEnginePackageFolderGivesItsPin(t *testing.T) {
 		t.Fatal(err)
 	}
 	pin, ok, err := KitPin(read, engine.KitLlamacpp, chatContract, "windows", "amd64")
-	if err != nil || !ok || !pin.Loans || pin.Release != "b13171-oa.1" {
+	if err != nil || !ok || !pin.Loans || pin.Release != "b13171-oa.3" {
 		t.Fatalf("pin %+v, %v, %v", pin, ok, err)
 	}
 	if linux, ok, err := KitPin(read, engine.KitLlamacpp, chatContract, "linux", "amd64"); !ok || err != nil || linux.Program != "llama-server" {

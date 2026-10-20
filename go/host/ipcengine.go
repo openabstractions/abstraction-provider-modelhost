@@ -395,6 +395,8 @@ type ipcLaunch struct {
 	loaded   bool
 	startErr error
 	cleaned  chan struct{}
+	// ended is set when a lender ends one of the launch's loans.
+	ended    *loanEnded
 	stopMu   sync.Mutex
 	stopping *ipcStopAttempt
 	stopBy   time.Time
@@ -492,6 +494,40 @@ func (e *IPCEngine) Process() *engineproc.Process {
 		return nil
 	}
 	return e.running.process
+}
+
+// LoanEnded loads the ended flag of the running launch's loans:
+// memory only, never a wait on the lender.
+func (e *IPCEngine) LoanEnded() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.running != nil && e.running.ended.Ended()
+}
+
+// ProofFailed reports whether the proof of a part the running launch read
+// failed: its calls end failed, and the launch stops at once.
+func (e *IPCEngine) ProofFailed() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.running != nil && e.running.ended.failedNow()
+}
+
+// LaunchEnded is the running launch's loan end: fired closes when a lender
+// ends one of its loans, cleaned when the launch is gone, and current
+// reports whether it is still the running launch. A launch with no loan
+// answers ok false.
+func (e *IPCEngine) LaunchEnded() (fired, cleaned <-chan struct{}, current func() bool, ok bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	launch := e.running
+	if launch == nil || launch.ended == nil {
+		return nil, nil, nil, false
+	}
+	return launch.ended.Fired(), launch.cleaned, func() bool {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		return e.running == launch
+	}, true
 }
 
 func (e *IPCEngine) report(err error) {
@@ -602,7 +638,7 @@ func (e *IPCEngine) Start(ctx context.Context) (holder.Owned, error) {
 		return nil, refuse(NoEngine, "the engine package %s did not start: %v", p.Name(), err)
 	}
 	owned := &engineproc.Owned{Name: p.Name(), Process: process}
-	launch := &ipcLaunch{Owned: owned, process: process, cleaned: make(chan struct{})}
+	launch := &ipcLaunch{Owned: owned, process: process, cleaned: make(chan struct{}), ended: engineLoans(loans).ended}
 	if handedErr != nil {
 		launch.startErr = refuse(Unavailable, "closing the launcher's copy of the endpoint: %v", handedErr)
 	} else {
@@ -648,6 +684,7 @@ func (e *IPCEngine) cleanLaunch(launch *ipcLaunch, exited <-chan struct{}, clean
 func (e *IPCEngine) lend(p *IPCPackage) (map[string]string, []*engineLoan, error) {
 	parts := map[string]string{}
 	var loans []*engineLoan
+	ended := newLoanEnded()
 	fail := func(err error) (map[string]string, []*engineLoan, error) {
 		for _, l := range loans {
 			l.close()
@@ -655,7 +692,7 @@ func (e *IPCEngine) lend(p *IPCPackage) (map[string]string, []*engineLoan, error
 		return nil, nil, err
 	}
 	if e.opts.Set != "" {
-		lent, err := e.lendSet(p)
+		lent, err := e.lendSet(p, ended)
 		if err != nil {
 			e.report(fmt.Errorf("the engine package %s's set is read from its files: %w", p.Name(), err))
 		}
@@ -673,7 +710,7 @@ func (e *IPCEngine) lend(p *IPCPackage) (map[string]string, []*engineLoan, error
 			return fail(refuse(NoEngine, "the engine package %s declares no %s part", p.Name(), role))
 		}
 		if accepts, devices := loanDeliveries(shape); source.Model != "" && e.opts.Borrowing != nil && len(accepts) > 0 {
-			l, err := borrowPart(e.opts.Borrowing, source.Model, p.Name()+" "+role, accepts, devices)
+			l, err := borrowPart(e.opts.Borrowing, source.Model, p.Name()+" "+role, accepts, devices, ended, e.report)
 			if err == nil {
 				loans = append(loans, l)
 				parts[role] = l.argument
@@ -694,7 +731,7 @@ func (e *IPCEngine) lend(p *IPCPackage) (map[string]string, []*engineLoan, error
 
 // lendSet borrows the set's manifest once and gives each of the package's
 // mapping parts that the set lists its own document of the loan.
-func (e *IPCEngine) lendSet(p *IPCPackage) (map[string]*engineLoan, error) {
+func (e *IPCEngine) lendSet(p *IPCPackage, ended *loanEnded) (map[string]*engineLoan, error) {
 	if e.opts.Borrowing == nil {
 		return nil, errors.New("model residency is not installed beside the model host")
 	}
@@ -728,10 +765,13 @@ func (e *IPCEngine) lendSet(p *IPCPackage) (map[string]*engineLoan, error) {
 	}
 	byEntry, err := prepareLoanByRole(result.Loan, entryRoles)
 	if err != nil {
+		discardEnded(result)
 		return nil, err
 	}
+	ended.watch(result, e.report)
 	out := map[string]*engineLoan{}
 	for entry, l := range byEntry {
+		l.ended = ended
 		out[entries[entry]] = l
 	}
 	return out, nil
@@ -751,6 +791,11 @@ func loanDeliveries(shape engine.PartShape) ([]lend2.Delivery, []lend2.DeviceHan
 		}
 	}
 	if len(devices) > 0 {
+		// A promise is a device part still being filled: it comes before
+		// device for a shape that waits on ready pipes.
+		if slices.Contains(shape.Loans, engine.LoanKindPromise) {
+			accepts = append(accepts, lend2.DeliveryPromise)
+		}
 		accepts = append(accepts, lend2.DeliveryDevice)
 	}
 	if !slices.Contains(accepts, lend2.DeliveryMapping) {
@@ -762,7 +807,7 @@ func loanDeliveries(shape engine.PartShape) ([]lend2.Delivery, []lend2.DeviceHan
 
 // borrowPart borrows model from residency for launch and prepares its
 // handles (KIT-MR5, STO-N3).
-func borrowPart(b lend2.Lending, model, launch string, accepts []lend2.Delivery, devices []lend2.DeviceHandle) (*engineLoan, error) {
+func borrowPart(b lend2.Lending, model, launch string, accepts []lend2.Delivery, devices []lend2.DeviceHandle, ended *loanEnded, log func(error)) (*engineLoan, error) {
 	for len(launch) > 128 {
 		_, size := utf8.DecodeLastRuneInString(launch)
 		launch = launch[:len(launch)-size]
@@ -777,7 +822,14 @@ func borrowPart(b lend2.Lending, model, launch string, accepts []lend2.Delivery,
 	if result.Outcome != lend2.LendOutcomeLent || result.Loan == nil {
 		return nil, fmt.Errorf("borrow %s: %s: %s", model, result.Outcome, result.Detail)
 	}
-	return prepareLoan(result.Loan, "")
+	l, err := prepareLoan(result.Loan, "")
+	if err != nil {
+		discardEnded(result)
+		return nil, err
+	}
+	ended.watch(result, log)
+	l.ended = ended
+	return l, nil
 }
 
 // errBorrowRefused is residency refusing this provider the model. The

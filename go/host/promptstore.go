@@ -144,6 +144,10 @@ type promptStore struct {
 	// before a clear keeps nothing, so a Clear or Off removes the
 	// conversations being sealed beside it too.
 	cleared uint64
+	// dropped counts drops per model and engine build (drop); guarded by
+	// mu. A seal of that model and build that began before one keeps
+	// nothing.
+	dropped map[string]uint64
 	// refused is wrap@1 refusing this model host: the store keeps nothing
 	// on disk from then on and leaves the envelopes there untouched.
 	refused atomic.Bool
@@ -177,7 +181,7 @@ func (s *promptStore) seal(ctx context.Context, key promptKey, parts []string) e
 		return fmt.Errorf("modelhost: an envelope holds 1 to %d parts", maxPromptParts)
 	}
 	s.mu.Lock()
-	began := s.cleared
+	began, beganDrop := s.cleared, s.dropped[dropKey(key.Model, key.Engine)]
 	s.mu.Unlock()
 	header := key.header()
 	dataKey := make([]byte, 32)
@@ -276,7 +280,7 @@ func (s *promptStore) seal(ctx context.Context, key promptKey, parts []string) e
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.off.Load() || s.cleared != began {
+	if s.off.Load() || s.cleared != began || s.dropped[dropKey(key.Model, key.Engine)] != beganDrop {
 		// Turned off or cleared while this envelope was written: it is
 		// not kept.
 		s.discard(info.Size(), "cleared during save")

@@ -81,14 +81,14 @@ func (e *IPCEngine) startOnChannel(hold *programfiles.Hold) (holder.Owned, error
 	ch := h.Channel(enginechannel.Options{})
 	ctx, cancel := context.WithCancel(e.opts.Context)
 	owned := &engineproc.Owned{Name: p.Name(), Process: process}
-	launch := &ipcLaunch{Owned: owned, process: process, cleaned: make(chan struct{})}
+	launch := &ipcLaunch{Owned: owned, process: process, cleaned: make(chan struct{}), ended: lent.ended}
 	if handedErr != nil {
 		launch.startErr = refuse(Unavailable, "closing the launcher's end of the engine channel: %v", handedErr)
 	} else {
 		owned.ReadyWithin = e.opts.Ready
 		// A turn nobody observes within one relayed call's bound has lost
 		// its caller.
-		chat := &ChatService{Context: ctx, Idle: e.opts.CallTimeout, Turn: ChatEngineTurn{Client: inference.ChatEngineClient{Channel: ch}, Model: p.Name()}, Server: "modelhost"}
+		chat := &ChatService{Context: ctx, Idle: e.opts.CallTimeout, Turn: ChatEngineTurn{Client: inference.ChatEngineClient{Channel: ch}, Model: p.Name(), Proof: lent.ended}, Server: "modelhost"}
 		owned.Probe = func(probe context.Context) (bool, error) { return e.loadOnChannel(probe, launch, ch, handle, chat) }
 		owned.Sockets = func() error { return enginelaunch.CheckSocketOnly(nil, process.Contains()) }
 		owned.SocketWord = EngineNetworkSocket

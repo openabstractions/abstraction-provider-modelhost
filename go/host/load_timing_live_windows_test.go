@@ -312,8 +312,8 @@ func TestLiveLoadTiming(t *testing.T) {
 		t.Fatalf("load: %v\n%s\n%s", err, timeline.String(), lender.log.String())
 	}
 	ready := time.Since(stamps.start)
-	first := firstToken(ctx, t, h, name)
-	firstAt := time.Since(stamps.start)
+	first, firstSeen := firstToken(ctx, t, h, name)
+	firstAt := firstSeen.Sub(stamps.start)
 	t.Logf("timeline (record %v):\n%s", recorded, timeline.String())
 	t.Logf("residencyd:\n%s", lender.log.String())
 	t.Logf("request to ready %.2f s; first token %.2f s after the request (%.2f s after ready): %q",
@@ -428,8 +428,9 @@ func warmRange(t *testing.T, path string, off, length int64) {
 }
 
 // firstToken asks one short streamed chat turn of name and answers the
-// first content it streams.
-func firstToken(ctx context.Context, t *testing.T, h *Host, name string) string {
+// first content it streams and when. It reads the turn to its end and logs how long
+// Done came after the last token: the wait for a pending proof.
+func firstToken(ctx context.Context, t *testing.T, h *Host, name string) (string, time.Time) {
 	t.Helper()
 	body, _ := json.Marshal(map[string]any{"model": name, "max_tokens": 8, "temperature": 0, "stream": true,
 		"messages": []map[string]string{{"role": "user", "content": "Say hello."}}})
@@ -448,8 +449,15 @@ func firstToken(ctx context.Context, t *testing.T, h *Host, name string) string 
 		t.Fatalf("chat: status %d: %s", response.StatusCode, data)
 	}
 	lines := bufio.NewScanner(response.Body)
+	first := ""
+	var firstAt, lastAt time.Time
 	for lines.Scan() {
 		data, ok := strings.CutPrefix(lines.Text(), "data: ")
+		if ok && data == "[DONE]" && first != "" {
+			t.Logf("Done came %d ms after the last token (%d ms after the first)",
+				time.Since(lastAt).Milliseconds(), time.Since(firstAt).Milliseconds())
+			return first, firstAt
+		}
 		if !ok || data == "[DONE]" {
 			continue
 		}
@@ -463,10 +471,16 @@ func firstToken(ctx context.Context, t *testing.T, h *Host, name string) string 
 		}
 		if json.Unmarshal([]byte(data), &chunk) == nil && len(chunk.Choices) > 0 {
 			if c := chunk.Choices[0].Delta.Content + chunk.Choices[0].Delta.ReasoningContent; c != "" {
-				return c
+				lastAt = time.Now()
+				if first == "" {
+					first, firstAt = c, lastAt
+				}
 			}
 		}
 	}
+	if first != "" {
+		return first, firstAt
+	}
 	t.Fatalf("the stream ended with no token: %v", lines.Err())
-	return ""
+	return "", time.Time{}
 }

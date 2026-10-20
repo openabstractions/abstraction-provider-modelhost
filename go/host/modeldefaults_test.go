@@ -66,6 +66,9 @@ func TestCuratedModelDefaultsRequireCurrentMatchingProof(t *testing.T) {
 	if !reflect.DeepEqual(h.options.Engine.Arguments, base) {
 		t.Fatal("per-model defaults mutated shared engine")
 	}
+	// Without current matching proof the file's own parts still set the
+	// table and draft settings; the catalogue's context plan needs the proof.
+	fileOnly := []string{"--parallel", "1", "--spec-type", "draft-mtp", "--spec-draft-n-max", "3", "--lazy-mode", "on"}
 	for name, change := range map[string]func(*content.Object){"named": func(p *content.Object) { p.Evidence = content.EvidenceNamed }, "digest": func(p *content.Object) {
 		p.Digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	}, "size": func(p *content.Object) { p.Size-- }, "binding": func(p *content.Object) { p.Locator = "other.gguf" }, "stamp": func(p *content.Object) { p.Modified = "" }, "partial": func(p *content.Object) { p.Partial = true }} {
@@ -73,14 +76,14 @@ func TestCuratedModelDefaultsRequireCurrentMatchingProof(t *testing.T) {
 			p := proof
 			change(&p)
 			h.options.Source = defaultProofSource{proof: p, current: true}
-			if args := h.modelEngine(model, object).Arguments; !reflect.DeepEqual(args, base) {
+			if args := h.modelEngine(model, object).Arguments; !reflect.DeepEqual(args, fileOnly) {
 				t.Fatalf("unproven defaults %v", args)
 			}
 		})
 	}
 	for _, src := range []Source{legacyDefaultSource{}, defaultProofSource{proof: proof, current: false}} {
 		h.options.Source = src
-		if args := h.modelEngine(model, object).Arguments; !reflect.DeepEqual(args, base) {
+		if args := h.modelEngine(model, object).Arguments; !reflect.DeepEqual(args, fileOnly) {
 			t.Fatalf("missing/stale optional proof changed args %v", args)
 		}
 	}
@@ -211,6 +214,30 @@ func TestLaunchSettingsFollowTheModelFile(t *testing.T) {
 		if !hasPair(args, "--lazy-mode", "off") || !hasPair(args, "--spec-type", "ngram-simple") || has(args, "--spec-draft-n-max") ||
 			strings.Count(strings.Join(args, " "), "--lazy-mode") != 1 || strings.Count(strings.Join(args, " "), "--spec-type") != 1 {
 			t.Fatalf("args %v", args)
+		}
+	})
+	t.Run("a file no catalogue names", func(t *testing.T) {
+		h := &Host{options: Options{Engine: Engine{logger: logger}, Source: defaultProofSource{proof: proof, current: false}}}
+		args := launchOn(h, partsFile(t, partsTable|partsDraft))
+		if !hasPair(args, "--lazy-mode", "on") || !hasPair(args, "--spec-type", "draft-mtp") || !hasPair(args, "--spec-draft-n-max", "3") {
+			t.Fatalf("args %v", args)
+		}
+	})
+	t.Run("a loan reads the table on a build that states it", func(t *testing.T) {
+		path := partsFile(t, partsTable|partsDraft)
+		for _, lazyLoan := range []bool{false, true} {
+			h := host()
+			h.options.Engine.Pin = EnginePin{Release: "b13171-oa.1", Loans: true, LazyLoan: lazyLoan}
+			h.options.Engine.Borrowing = &fakeBorrowing{}
+			args := launchOn(h, path)
+			if has(args, "--lazy-mode") != lazyLoan || !hasPair(args, "--spec-type", "draft-mtp") {
+				t.Fatalf("lazy_loan %v: args %v", lazyLoan, args)
+			}
+		}
+		h := host()
+		h.options.Engine.Pin = EnginePin{Release: "b13171-oa.1", Loans: true}
+		if args := launchOn(h, path); !hasPair(args, "--lazy-mode", "on") {
+			t.Fatalf("a launch without residency reads the file: args %v", args)
 		}
 	})
 	t.Run("damaged header", func(t *testing.T) {

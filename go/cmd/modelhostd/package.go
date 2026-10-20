@@ -269,6 +269,8 @@ func runServePackage(args []string, stdout, stderr io.Writer, getenv func(string
 	defer needs.stop()
 	h, err := holder.New(holder.Options{Leases: leases, Resource: name, Idle: needs.idle(*idle, report), Wait: *wait, KeepLoaded: true,
 		InFlight: relay.InFlight, OnError: report, Label: func(string) string { return pkg.Name() },
+		// Each new load reads the system's memory level.
+		Admit: func(_ context.Context, name string) error { needs.beforeLoad(name); return nil },
 		// A launch leases at least what it measured at its last load
 		// (resource RES-L9): the stated amount covers its weights alone.
 		Needs: host.NewPackageNeeds(state, pkg, parts, options, report)})
@@ -293,7 +295,7 @@ func runServePackage(args []string, stdout, stderr io.Writer, getenv func(string
 	}()
 	needsCtx, stopNeeds := context.WithCancel(ctx)
 	needsDone := make(chan struct{})
-	go func() { defer close(needsDone); needs.watch(needsCtx, h.YieldIdleWhile) }()
+	go func() { defer close(needsDone); needs.watch(needsCtx, h.YieldIdleWhile, h.YieldQuiet) }()
 	defer func() { stopNeeds(); <-needsDone }()
 	//unchecked: CLI output
 	fmt.Fprintf(stdout, "modelhostd serving %v of the engine package %s on %s\n", pkg.Contracts(), pkg.Name(), address)

@@ -405,12 +405,17 @@ func installOABuild(t *testing.T, build, state string) (EnginePin, string) {
 		Files: packageFiles(kept), Bundle: &engine.PackageArchive{Name: filepath.Base(bundle), Size: int64(len(data)), SHA256: hex.EncodeToString(sum[:])},
 		Review: m.Builds[0].Review}}
 	m.Parts[0].Loans = []engine.LoanKind{engine.LoanKindDeviceVkNt, engine.LoanKindMapping}
+	// A build that waits on ready pipes (oa.3) takes promise parts too, in
+	// the order its package lists them.
+	if os.Getenv("MODELHOST_LIVE_PROMISE") == "1" {
+		m.Parts[0].Loans = append(m.Parts[0].Loans, engine.LoanKindPromise)
+	}
 	read, err := ReadEnginePackage(writeEnginePackage(t, m))
 	if err != nil {
 		t.Fatal(err)
 	}
 	pin, ok, err := KitPin(read, engine.KitLlamacpp, chatContract, "windows", "amd64")
-	if err != nil || !ok || !pin.Loans {
+	if err != nil || !ok || !pin.Loans || pin.Promise != (os.Getenv("MODELHOST_LIVE_PROMISE") == "1") {
 		t.Fatalf("the OA build's package: %+v, %v, %v", pin, ok, err)
 	}
 	files := programfiles.NewVerifier(programfiles.Options{StateRoot: state})

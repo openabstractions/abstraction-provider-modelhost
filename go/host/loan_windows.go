@@ -110,6 +110,10 @@ func prepareLoanByRole(l *lend2.Loan, roles []string) (map[string]*engineLoan, e
 			if !used[p.Handle] {
 				//unchecked: a lent part handle no document took
 				windows.CloseHandle(windows.Handle(p.Handle))
+				if p.Ready != nil {
+					//unchecked: the ready pipe of a part no document took
+					windows.CloseHandle(windows.Handle(*p.Ready))
+				}
 			}
 		}
 		//unchecked: this provider's lease copy
@@ -138,6 +142,10 @@ func prepareLoanByRole(l *lend2.Loan, roles []string) (map[string]*engineLoan, e
 		if !used[p.Handle] {
 			//unchecked: a lent part handle no document took
 			windows.CloseHandle(windows.Handle(p.Handle))
+			if p.Ready != nil {
+				//unchecked: the ready pipe of a part no document took
+				windows.CloseHandle(windows.Handle(*p.Ready))
+			}
 		}
 	}
 	//unchecked: this provider's lease copy; each document holds its own duplicate

@@ -357,7 +357,7 @@ func TestEngineInstallRefusesAnUnpinnedArchive(t *testing.T) {
 	want := "no reviewed llama.cpp release is pinned"
 	if pin, ok := host.PinnedEngine(runtime.GOOS, runtime.GOARCH); ok {
 		if runtime.GOOS == "windows" && runtime.GOARCH == "amd64" {
-			want = "--archive cannot stage llama.cpp b13171-oa.1: the build ZIP lacks the Microsoft Visual C++"
+			want = "--archive cannot stage llama.cpp b13171-oa.3: the build ZIP lacks the Microsoft Visual C++"
 		} else {
 			want = "is not the pinned " + pin.Archive
 		}

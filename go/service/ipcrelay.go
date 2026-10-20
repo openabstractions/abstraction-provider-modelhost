@@ -18,6 +18,7 @@ import (
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 	"github.com/openabstractions/abstraction-provider-kit/go/engineproc"
 	"github.com/openabstractions/abstraction-provider-kit/go/providerhost"
+	"github.com/openabstractions/abstraction-provider-kit/go/refusal"
 	"github.com/openabstractions/abstraction-resource/go/holder"
 	storage "github.com/openabstractions/abstraction-storage/go"
 	contentapi "github.com/openabstractions/abstraction-storage/go/abstraction/storage/content"
@@ -71,7 +72,10 @@ type IPCRelay struct {
 	last     holder.Owned
 	direct   bool
 	inFlight atomic.Int64
-	speech   speechCapture
+	// endedWatched is the loan end of the launch watchLoanEnd watches.
+	endedMu      sync.Mutex
+	endedWatched <-chan struct{}
+	speech       speechCapture
 }
 
 // ListenIPCRelay takes the runtime leaf the starting runtime handed this
@@ -145,7 +149,7 @@ func (r *IPCRelay) report(err error) {
 // designated runtime, and answers. The runtime leaf admits only the
 // starting runtime's process.
 func (r *IPCRelay) serveCall(parent context.Context, conn listen.Conn) error {
-	callCtx, cancel := context.WithTimeout(parent, RelayCallBudget)
+	callCtx, cancel := context.WithCancel(parent)
 	defer cancel()
 	call, err := listen.ReceiveFramed(callCtx, conn, listen.Program, MaxFrameBytes)
 	if call != nil {
@@ -296,9 +300,69 @@ type startRefused struct {
 
 func (w startRefused) Start(wire.RequestV3) (wire.ChatAdmission, error) { return w.admission, nil }
 
+// watchLoanEnd stops the running launch at its request boundary once a
+// lender ends one of its loans: at once when no call uses it,
+// otherwise when its calls end, while it is still the running launch. One
+// watch runs per launch.
+func (r *IPCRelay) watchLoanEnd(name string) {
+	fired, cleaned, current, ok := r.Launcher.LaunchEnded()
+	if !ok {
+		return
+	}
+	r.endedMu.Lock()
+	if r.endedWatched == fired {
+		r.endedMu.Unlock()
+		return
+	}
+	r.endedWatched = fired
+	r.endedMu.Unlock()
+	go func() {
+		select {
+		case <-fired:
+		case <-cleaned:
+			return
+		}
+		switch {
+		case !current():
+		case r.Launcher.ProofFailed():
+			// A failed proof stops the launch at once; its calls end
+			// failed.
+			r.Holder.Unload(name, "the proof of a part its model read failed")
+		default:
+			r.Holder.UnloadIdleWhile(name, "its lender ended its loan", current)
+		}
+	}()
+}
+
 // ensure is the running engine's client, loading it first.
 func (r *IPCRelay) ensure(ctx context.Context) (listen.FrameClient, error) {
 	name := r.Package.Name()
+	// A loan its lender ended stops the engine at this request, which reads
+	// unavailable; the next request launches it again.
+	// A launch whose proof failed was stopped at once, and this request
+	// launches it again.
+	if r.Launcher.ProofFailed() {
+		if r.Holder != nil {
+			r.Holder.Unload(name, "the proof of a part its model read failed")
+		} else {
+			r.started.Lock()
+			if r.last != nil && r.last.Stop() {
+				r.last = nil
+			}
+			r.started.Unlock()
+		}
+	} else if r.Launcher.LoanEnded() {
+		if r.Holder != nil {
+			r.Holder.Unload(name, "its lender ended its loan")
+		} else {
+			r.started.Lock()
+			if r.last != nil && r.last.Stop() {
+				r.last = nil
+			}
+			r.started.Unlock()
+		}
+		return listen.FrameClient{}, refusal.New(host.LoanEnded, "the lender of %s ended its loan; the next request launches it again", name)
+	}
 	if r.Holder != nil {
 		end, err := r.Holder.Begin(ctx, name)
 		if err != nil {
@@ -310,6 +374,7 @@ func (r *IPCRelay) ensure(ctx context.Context) (listen.FrameClient, error) {
 		}); err != nil {
 			return listen.FrameClient{}, err
 		}
+		r.watchLoanEnd(name)
 	} else {
 		r.started.Lock()
 		if _, ok := r.Launcher.Client(); !ok {

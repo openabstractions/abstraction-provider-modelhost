@@ -56,6 +56,10 @@ type EnginePin struct {
 	// Loans is true for OA's own build (adopters/llamacpp), which takes its
 	// model as oa-loan:<N> (KIT-MB7). A build that reads paths has false.
 	Loans bool
+	// Promise is true for a build whose weights part lists the promise loan
+	// kind: it waits on each promised part's ready pipe before it reads the
+	// part, so its borrow accepts promise parts.
+	Promise bool
 	// SlotState is what a slot file this build saves holds, from the
 	// package profile's slot_state: "target+draft" when a launch with a
 	// draft context writes the draft's state beside the target's (a
@@ -66,6 +70,10 @@ type EnginePin struct {
 	// PrefillShare is true for a build that takes --prefill-share, from the
 	// package profile's prefill_share.
 	PrefillShare bool
+	// LazyLoan is true for a build that reads a lazily read table
+	// (--lazy-mode on) from a lent model: the package profile's lazy_loan
+	// names this build's "<os>-<arch>".
+	LazyLoan bool
 	// Targets are the graphics families the build's device code is built
 	// for (EngineManifest builds[].targets); empty runs on any. A computer
 	// whose graphics hold none of them gets no launch (fits).

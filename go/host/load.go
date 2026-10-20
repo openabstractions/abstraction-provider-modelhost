@@ -94,6 +94,16 @@ func (h *Host) ensureShared(ctx context.Context, name string, speculative bool) 
 	if ctx.Err() != nil {
 		return "", refuse(Unavailable, "%v", ctx.Err())
 	}
+	// A loan its lender ended stops the engine at this request, which reads
+	// unavailable; the next request loads the model again.
+	// A loan whose proof failed was stopped at once, and this request
+	// loads the model again.
+	if ended, failed := h.loanEndState(name); failed {
+		h.resources.Unload(name, "the proof of a part its model read failed")
+	} else if ended {
+		h.resources.Unload(name, "its lender ended its loan")
+		return "", refuse(LoanEnded, "the lender of %s ended its loan; the next request loads it again", name)
+	}
 	// A request waits here while the model yields at its request boundary
 	// (resource RES-L3); a preload never waits behind a yield.
 	if !speculative {

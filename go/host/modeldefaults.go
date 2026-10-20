@@ -59,12 +59,13 @@ func (h *Host) modelEngines(model Model, object Object) []Engine {
 	if engine.Embeddings {
 		return []Engine{engine}
 	}
+	parts := launchParts(engine, h.fileParts(object.Path))
 	entry, curated := h.curatedEntry(model, object)
 	if !curated {
+		engine.Arguments = fileArguments(engine.Arguments, parts)
 		return []Engine{engine}
 	}
 	plan := h.contextPlan(entry, profiled)
-	parts := h.fileParts(object.Path)
 	engines := []Engine{planEngine(engine, entry, parts, plan, profiled)}
 	// The plan with the smaller RAM prompt cache comes before fewer slots,
 	// and every smaller plan keeps that cache.
@@ -287,7 +288,41 @@ func planArguments(configured []string, entry modelwire.FitEntry, parts gguf.Fac
 	if resident && !flags["--parallel"] {
 		args = append(args, "--parallel", strconv.Itoa(plan.slots))
 	}
-	// Provider-owned optimization for a curated file with its own MTP draft
+	return partArguments(args, flags, parts)
+}
+
+// launchParts is parts as engine's launch can use them. A launch that
+// borrows its model reads a row table from the loan only on a build whose
+// package states it (EnginePin.LazyLoan); b13171-oa.1 exits after loading a
+// lent model with --lazy-mode on. Such a launch keeps the table resident.
+func launchParts(engine Engine, parts gguf.Facts) gguf.Facts {
+	if parts.RowTable && engine.Pin.Loans && engine.Borrowing != nil && !engine.Pin.LazyLoan {
+		parts.RowTable = false
+	}
+	return parts
+}
+
+// fileArguments is configured with the table and draft settings the model
+// file's parts call for: a launch of a file no catalogue entry names.
+func fileArguments(configured []string, parts gguf.Facts) []string {
+	args, err := EngineArguments(configured)
+	if err != nil {
+		return slices.Clone(configured)
+	}
+	flags := map[string]bool{}
+	for i := 0; i < len(args); i++ {
+		flags[args[i]] = true
+		if engineFlags[args[i]].value != nil {
+			i++
+		}
+	}
+	return partArguments(args, flags, parts)
+}
+
+// partArguments adds to args the table and draft settings parts call for,
+// except those the operator's own flags set.
+func partArguments(args []string, flags map[string]bool, parts gguf.Facts) []string {
+	// Provider-owned optimization for a file with its own MTP draft
 	// layer. The file's
 	// header decides: a fine-tune of the same family may ship without the
 	// layer. No store supplies flags. An explicit speculation mode keeps its

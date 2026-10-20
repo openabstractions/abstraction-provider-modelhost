@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/openabstractions/abstraction-facade/go/programfiles"
@@ -28,7 +29,7 @@ const manifestFile = "oa-engine.json"
 // OpenAbstractions: the folder of each holds its oa-engine.json. They travel
 // inside the signed provider program, so their manifests carry its signature.
 //
-// packages/llama.cpp-vulkan is OA's llama.cpp build b13171-oa.1, Windows x64
+// packages/llama.cpp-vulkan is OA's llama.cpp build b13171-oa.3, Windows x64
 // Vulkan: upstream b13171 with adopters/llamacpp/oa-native.patch, built by
 // adopters/llamacpp/build_native.py. The archive is that build's ZIP, named by
 // size, SHA-256 and source commit; it has no download URL. The build's
@@ -118,6 +119,12 @@ const slotStateProfileKey = "slot_state"
 // prefillShareProfileKey is the engine profile key whose value true states
 // that the build takes --prefill-share (EnginePin.PrefillShare).
 const prefillShareProfileKey = "prefill_share"
+
+// lazyLoanProfileKey is the engine profile key that lists the builds, as
+// "<os>-<arch>" words separated by spaces, that read a lazily read table
+// from a lent model (EnginePin.LazyLoan). A build's ZIP can lag the
+// package's version, so the key names builds and never the whole package.
+const lazyLoanProfileKey = "lazy_loan"
 
 // profileString is m's profile value under key as a string: a JSON string
 // or the bare text. A missing key is "".
@@ -261,10 +268,12 @@ func buildPin(m *engine.EngineManifest, b engine.EngineBuild) (EnginePin, error)
 	for _, p := range m.Parts {
 		if p.Role == "weights" && len(p.Loans) > 0 && p.Loans[0] != engine.LoanKindPath {
 			pin.Loans = true
+			pin.Promise = slices.Contains(p.Loans, engine.LoanKindPromise)
 		}
 	}
 	pin.SlotState = profileString(m, slotStateProfileKey)
 	pin.PrefillShare = profileString(m, prefillShareProfileKey) == "true"
+	pin.LazyLoan = slices.Contains(strings.Fields(profileString(m, lazyLoanProfileKey)), b.OS+"-"+b.Arch)
 	if err := pin.valid(); err != nil {
 		return EnginePin{}, fmt.Errorf("the engine package %s: %w", m.Name, err)
 	}

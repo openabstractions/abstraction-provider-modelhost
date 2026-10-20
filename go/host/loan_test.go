@@ -101,6 +101,15 @@ func TestABorrowAcceptsDevicePartsAndNamesTheEnginesLease(t *testing.T) {
 		!slices.Equal(fake.devices, []lend2.DeviceHandle{lend2.DeviceHandleVkNt}) || !slices.Equal(fake.leases, []string{"lease-7"}) {
 		t.Fatalf("Borrow accepts %v with devices %v and leases %v", fake.accepts, fake.devices, fake.leases)
 	}
+	// A build whose weights part lists promise takes device parts still
+	// being filled, listed before device.
+	e.Pin.Promise = true
+	if _, err := e.borrow(loanModel, "chat", "lease-8"); err == nil {
+		t.Fatal("a refused borrow prepared a loan")
+	}
+	if !slices.Equal(fake.accepts, []lend2.Delivery{lend2.DeliveryMapping, lend2.DeliveryPromise, lend2.DeliveryDevice}) {
+		t.Fatalf("a promise build's Borrow accepts %v", fake.accepts)
+	}
 }
 
 // labelLeases is a lease service that grants lease-<n> and records labels;

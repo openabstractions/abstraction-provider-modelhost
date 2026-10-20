@@ -30,6 +30,10 @@ type ChatEngineTurn struct {
 	Cache *engine.CacheKey
 	// Media reads an image part's bytes by its content digest.
 	Media func(digest string) ([]byte, error)
+	// Proof is the launch's loans' proof: a turn that begins while it is
+	// pending holds its end until it settles. Nil holds
+	// nothing.
+	Proof *loanEnded
 }
 
 // ErrChatEngineUnsupported is a chat@3 request chat-engine@1 cannot carry;
@@ -61,13 +65,29 @@ func (t ChatEngineTurn) Run(ctx context.Context, content wire.ChatContent, emit 
 	if err != nil {
 		return wire.ChatResult{}, err
 	}
+	// A turn that begins while proof is pending read the unproven part.
+	pending := t.Proof.pending()
 	out := &chatEvents{emit: emit, blocks: map[wire.ChatPartKind]int64{}}
 	text := &partWriter{events: out, kind: wire.ChatPartKindText}
 	reasoning := &partWriter{events: out, kind: wire.ChatPartKindReasoning}
 	done, err := t.Client.Generate(ctx, g, messages, bytes.NewReader(texts), media, text, reasoning, nil)
 	result := wire.ChatResult{Outcome: wire.ChatResultOutcomeCompleted}
+	// The turn's tool calls and end wait for the proof of the parts it
+	// read; a failed proof ends it failed, whatever the engine answered,
+	// and no tool call reaches the caller.
+	// A caller who left meanwhile settles at once with its context's error,
+	// which ends the turn cancelled.
+	if pending {
+		if settled := t.Proof.settle(ctx); errors.Is(settled, errProofFailed) {
+			err = errProofFailed
+		} else if settled != nil {
+			err = settled
+		}
+	}
 	var ended *enginechannel.Ended
 	switch {
+	case errors.Is(err, errProofFailed):
+		result.Outcome, result.Cause = wire.ChatResultOutcomeFailed, ProofFailed
 	case err == nil:
 		for _, call := range done.ToolCalls {
 			block := out.next

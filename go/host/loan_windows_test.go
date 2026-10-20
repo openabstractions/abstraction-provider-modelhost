@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -376,5 +377,41 @@ func TestALoansDevicePartsAreInheritedLikeItsSections(t *testing.T) {
 	lent.close()
 	if open, _ := heldHandle(uintptr(device)); open {
 		t.Fatal("the device part's handle is still open after close")
+	}
+}
+
+// A promised part's ready pipe goes to the engine beside the part: it is
+// inherited like the part's handle, and close gives up this provider's copy.
+func TestAPromisedPartsReadyPipeIsInheritedBesideIt(t *testing.T) {
+	section, lease, leaseReader := lentHandles(t)
+	defer windows.CloseHandle(leaseReader)
+	device, err := windows.CreateEvent(nil, 0, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ready, filled windows.Handle
+	if err := windows.CreatePipe(&ready, &filled, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(filled)
+	file := lend2.BackingFile
+	vk := lend2.DeviceHandleVkNt
+	readyEnd := int64(ready)
+	l := &lend2.Loan{ID: "loan-4", Program: "modelhost", Object: loanModel, Residence: lend2.ResidenceDevice, Proven: true, Lease: int64(lease),
+		Parts: []lend2.Part{{Role: "weights", Digest: loanModel, Length: 4096, Delivery: lend2.DeliveryMapping, Backing: &file, Handle: int64(section)},
+			{Role: "weights", Digest: loanModel, Length: 1024, Delivery: lend2.DeliveryPromise, Device: &vk, Handle: int64(device), Offset: 1024, Ready: &readyEnd}}}
+	lent, err := prepareLoan(l, "weights")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lent.inherit) != 5 || !slices.Contains(lent.inherit, uintptr(ready)) {
+		t.Fatalf("inherit %v, want the document's reader, the section, the promised part, its ready pipe and the lease", lent.inherit)
+	}
+	if open, inheritable := heldHandle(uintptr(ready)); !open || !inheritable {
+		t.Fatalf("the ready pipe: open %v, inheritable %v", open, inheritable)
+	}
+	lent.close()
+	if open, _ := heldHandle(uintptr(ready)); open {
+		t.Fatal("the ready pipe is still open after close")
 	}
 }

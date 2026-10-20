@@ -473,6 +473,36 @@ environment and handle table then name no model file
 (`TestLiveLoanChat`, `TestALoanBecomesTheEnginesOaLoanArgument`,
 `TestALaunchBorrowsOnlyForAnEngineThatTakesLoans`).
 
+Before it admits each request on a lent model, the model host reads the
+loan's ended flag, set from the lender's `ended` pipe by a waiting reader;
+the check reads local memory and never waits. A loan the lender ended stops
+the engine at that boundary, and the request is answered `unavailable` with
+reason `loan:ended`. An idle engine stops when the cause byte arrives. An
+`ended` pipe that closes with no cause byte leaves the engine serving and is
+logged. The model host keeps the read end and passes it to no engine
+(storage STO-L11, `TestALoanItsLenderEndedStopsAtTheNextRequest`).
+
+A loan with a `promise` part is proof pending until its `ended` pipe gives
+`p` (storage STO-L10, STO-L11). A chat, completion or embedding call that
+begins on that engine while proof is pending streams its output as it comes,
+and its terminal state waits for the proof. A tool call is complete only
+after the model's bytes are proven: on the engine's event stream the line
+that completes a call (its arguments parse, or the finish reason is
+`tool_calls`) waits with the terminal state, and an oa-engine turn sends its
+tool calls after the proof. Text and reasoning stream before it
+(`TestAToolCallCompletesOnlyAfterTheProof`). `p` releases it and the reader
+reads on. `d` before `p` ends each such call failed with detail
+`part:proof_failed`, stops the engine at once, and removes the prompt-cache
+envelopes saved for that model and engine build, with any save in progress.
+The next request loads the model again. End of file, or a cause byte, before
+`p` releases the held terminal states with one log line. A call that began
+after `p` keeps its terminal state when a cause byte arrives later
+(`TestProofThenReturnOnOnePipe`, `TestTerminalStateWaitsForProof`,
+`TestProofFailureFailsTheAnswer`, `TestProofFailureReloadsAtTheNextCall`,
+`TestDeadLenderReleasesDone`, `TestCallThatDidNotReadThePartStaysDone`,
+`TestEngineAndHostReadTheirOwnBytes`, `TestProofFailureDropsSavedPromptCache`,
+`TestAnEngineTurnHoldsItsEndForTheProof`).
+
 ## What it serves as video
 
 With `--video-model` the provider also serves `video@1` (inference
@@ -785,7 +815,10 @@ while no call on it runs or waits. Abstraction.resource raises that
 request for the system as well: on the operating system's memory-pressure
 notice for the memory the resident holds, and, for a resident on a
 discrete graphics card, when the person turns on the operating system's
-power-saving mode. An explicit unload drains admitted work first. Every
+power-saving mode. On macOS, whose notice may never reach a small
+process, each new load also reads the memory level, and a standing
+pressure frees the residents no call uses while the load goes on. An
+explicit unload drains admitted work first. Every
 planned stop saves each conversation under MODELHOST-W1 before the engine
 stops. Shutdown, withdrawal (MODELHOST-H9), loss of a required lease and
 engine failure remain safety exits. Every stop records its cause and the

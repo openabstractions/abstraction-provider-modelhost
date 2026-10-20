@@ -44,6 +44,9 @@ type engineLoan struct {
 	inherit     []uintptr
 	closeCopies func()
 	finish      func(deliver bool)
+	// ended is set when the lender ends the loan; every loan of
+	// one launch shares it.
+	ended *loanEnded
 }
 
 func (l *engineLoan) handOver(deliver bool) {
@@ -70,6 +73,7 @@ func engineLoans(loans []*engineLoan) *engineLoan {
 	all := &engineLoan{}
 	for _, l := range loans {
 		all.inherit = append(all.inherit, l.inherit...)
+		all.ended = cmp.Or(all.ended, l.ended)
 	}
 	all.finish = func(deliver bool) {
 		for _, l := range loans {
@@ -152,8 +156,13 @@ func (e Engine) borrow(model, alias, lease string) (*engineLoan, error) {
 		}
 		lender = dated.WithContext(ctx)
 	}
-	result, err := lender.Lend("", model, launch, []lend2.Delivery{lend2.DeliveryMapping, lend2.DeliveryDevice},
-		[]lend2.DeviceHandle{lend2.DeviceHandleVkNt}, lease)
+	// A build that waits on ready pipes takes its device parts as promises,
+	// listed before device.
+	accepts := []lend2.Delivery{lend2.DeliveryMapping, lend2.DeliveryDevice}
+	if e.Pin.Promise {
+		accepts = []lend2.Delivery{lend2.DeliveryMapping, lend2.DeliveryPromise, lend2.DeliveryDevice}
+	}
+	result, err := lender.Lend("", model, launch, accepts, []lend2.DeviceHandle{lend2.DeviceHandleVkNt}, lease)
 	if err != nil {
 		return nil, fmt.Errorf("modelhost: borrow %s: %w", model, err)
 	}
@@ -162,14 +171,18 @@ func (e Engine) borrow(model, alias, lease string) (*engineLoan, error) {
 	}
 	lent, err := prepareLoan(result.Loan, "weights")
 	if err != nil {
+		discardEnded(result)
 		return nil, err
 	}
 	// A launch whose model is pinned by content skips the file's proof
 	// against the pin (Files.LaunchPlaced): the loan must lend those bytes.
 	if pin := e.modelPin; pin != nil && !lendsPinned(result.Loan, *pin) {
 		lent.close()
+		discardEnded(result)
 		return nil, fmt.Errorf("modelhost: borrow %s: the loan's weights are not the pinned model content", model)
 	}
+	lent.ended = newLoanEnded()
+	lent.ended.watch(result, e.logEnded)
 	return lent, nil
 }
 
@@ -202,6 +215,10 @@ func partHandles(l *lend2.Loan) []int64 {
 	handles := make([]int64, 0, len(l.Parts))
 	for _, p := range l.Parts {
 		handles = append(handles, p.Handle)
+		// A promised part's ready pipe goes to the engine beside the part.
+		if p.Ready != nil {
+			handles = append(handles, *p.Ready)
+		}
 	}
 	return handles
 }
@@ -212,4 +229,11 @@ func lendsMapping(l *lend2.Loan, role string) bool {
 	return slices.ContainsFunc(l.Parts, func(p lend2.Part) bool {
 		return p.Delivery == lend2.DeliveryMapping && (role == "" || p.Role == role)
 	})
+}
+
+// logEnded reports the line an ended pipe's reader writes.
+func (e Engine) logEnded(err error) {
+	if e.report != nil {
+		e.report(err)
+	}
 }

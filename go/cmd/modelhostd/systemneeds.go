@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strings"
 	"time"
 
@@ -41,15 +42,35 @@ func systemNeeds(resource string, unified func() (bool, error)) (memory, power b
 const fallbackIdle = 30 * time.Minute
 
 // systemNotices are the system's notices a provider's residents answer.
+// On macOS the kernel may never tell a small process of memory pressure,
+// so each new load there also reads the level, and a standing pressure
+// wakes the watch.
 type systemNotices struct {
 	memory, power *platform.Notice
+	wake          chan struct{}
+	// readsLevel is whether a new load reads the memory level: on macOS,
+	// whose notice reaches the largest processes first.
+	readsLevel bool
+}
+
+// beforeLoad reads the memory level before a new load. A standing pressure
+// wakes the watch, which frees the residents no call uses; the load itself
+// goes on.
+func (n *systemNotices) beforeLoad(string) {
+	if n == nil || !n.readsLevel || n.memory == nil || n.memory.Standing == nil || !n.memory.Standing() {
+		return
+	}
+	select {
+	case n.wake <- struct{}{}:
+	default:
+	}
 }
 
 // openSystemNeeds opens the notices that concern resource. A notice the
 // system does not offer is reported once.
 func openSystemNeeds(resource string, report func(error)) *systemNotices {
 	memory, power := systemNeeds(resource, instrument.AdapterUnified)
-	n := &systemNotices{}
+	n := &systemNotices{wake: make(chan struct{}, 1), readsLevel: runtime.GOOS == "darwin"}
 	if memory {
 		notice, err := platform.WatchMemoryPressure()
 		if err != nil {
@@ -80,7 +101,10 @@ func (n *systemNotices) idle(set time.Duration, report func(error)) time.Duratio
 
 // watch yields quiet residents on each notice until ctx ends. A resident
 // in use answers the notice when its calls end, if the need still stands.
-func (n *systemNotices) watch(ctx context.Context, yield func(cause string, still func() bool) []string) {
+// A wake from a new load frees the residents no call uses through quiet
+// and marks nothing for later: the loading model itself is in use, and it
+// may hold the level up by itself.
+func (n *systemNotices) watch(ctx context.Context, yield func(cause string, still func() bool) []string, quiet func(cause string) []string) {
 	var memory, power <-chan struct{}
 	var memoryStill, powerStill func() bool
 	if n.memory != nil {
@@ -95,6 +119,8 @@ func (n *systemNotices) watch(ctx context.Context, yield func(cause string, stil
 			return
 		case <-memory:
 			yield(causeMemoryPressure, memoryStill)
+		case <-n.wake:
+			quiet(causeMemoryPressure)
 		case <-power:
 			yield(causePowerSaving, powerStill)
 		}
