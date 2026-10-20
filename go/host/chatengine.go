@@ -36,6 +36,23 @@ type ChatEngineTurn struct {
 // nothing reached the engine.
 var ErrChatEngineUnsupported = errors.New("modelhost: the chat engine cannot carry this request")
 
+// errToolCallTooLarge is a request with a tool call whose arguments outgrow
+// one record of the engine's messages stream. A shorter conversation keeps the
+// call, so it is never a context overflow.
+var errToolCallTooLarge = fmt.Errorf("%w: tool call arguments past %d KiB", ErrChatEngineUnsupported, engineToolArguments>>10)
+
+// toolCallTooLarge is the reason of a chat@3 Start refused with it.
+var toolCallTooLarge = fmt.Sprintf("tool_call:too_large:%d", engineToolArguments)
+
+// The bounds of engine-types.thrift on what one Generate record and one
+// Message record carry.
+const (
+	engineTools         = 128
+	engineToolCalls     = 16
+	engineToolArguments = 32 << 10
+	engineCallID        = 128
+)
+
 // Run sends content to the engine and hands each chat@3 event to emit in
 // sequence, the end event last, and answers the terminal result. An error
 // is ErrChatEngineUnsupported before any event.
@@ -116,6 +133,9 @@ func (t ChatEngineTurn) request(content wire.ChatContent) (*engine.Generate, []*
 		}
 	}
 	if o := content.Options; o == nil || o.ToolChoice == nil || o.ToolChoice.Kind != wire.ChatToolChoiceKindNone {
+		if len(content.Tools) > engineTools {
+			return refuse("%d tools", len(content.Tools))
+		}
 		for _, tool := range content.Tools {
 			g.Tools = append(g.Tools, engine.Tool{Name: tool.Name, DescriptionBytes: int32(len(tool.Description)), ParametersBytes: int32(len(tool.Parameters))})
 			texts.WriteString(tool.Description)
@@ -133,11 +153,20 @@ func (t ChatEngineTurn) request(content wire.ChatContent) (*engine.Generate, []*
 			case wire.PartKindText:
 				text.WriteString(p.Text)
 			case wire.PartKindToolResult:
+				if len(p.CallID) > engineCallID {
+					return refuse("a tool call id of %d bytes", len(p.CallID))
+				}
 				msg.ToolCallID = p.CallID
 				text.WriteString(p.Text)
 			case wire.PartKindToolCall:
-				if len(msg.ToolCalls) == 16 || len(p.Arguments) > 32768 {
-					return refuse("a message with more than 16 tool calls, or arguments past 32 KiB")
+				if len(p.CallID) > engineCallID {
+					return refuse("a tool call id of %d bytes", len(p.CallID))
+				}
+				if len(p.Arguments) > engineToolArguments {
+					return nil, nil, nil, nil, errToolCallTooLarge
+				}
+				if len(msg.ToolCalls) == engineToolCalls {
+					return refuse("a message with more than %d tool calls", engineToolCalls)
 				}
 				msg.ToolCalls = append(msg.ToolCalls, engine.ToolCall{ID: p.CallID, Name: p.Name, Arguments: p.Arguments})
 			case wire.PartKindImage:

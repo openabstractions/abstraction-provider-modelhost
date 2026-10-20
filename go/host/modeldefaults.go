@@ -99,6 +99,9 @@ func (h *Host) curatedEntry(model Model, object Object) (modelwire.FitEntry, boo
 			return entry, true
 		}
 	}
+	if entry, ok := modelservice.CatalogEntry(proof.Digest, proof.Size); ok {
+		return entry, true
+	}
 	return modelwire.FitEntry{}, false
 }
 
@@ -138,7 +141,7 @@ func planEngine(engine Engine, entry modelwire.FitEntry, plan enginePlan, profil
 // launch whose free memory does not hold the full cache. ok is false when
 // the profile names none.
 func smallerCache(engine Engine, family string, profiled bool) (Engine, bool) {
-	ram := engineProfiles[family].RAMMinMiB
+	ram := profileForFamily(family).RAMMinMiB
 	if !profiled || engine.cache == nil || ram <= 0 || ram >= engine.cache.ramMiB {
 		return engine, false
 	}
@@ -193,8 +196,8 @@ type enginePlan struct {
 // size. A private recipe or a profile without slot_context keeps the use's
 // context in the engine's automatic slots.
 func (h *Host) contextPlan(entry modelwire.FitEntry, profiled bool) enginePlan {
-	profile, ok := engineProfiles[entry.Family]
-	if !profiled || !ok || profile.SlotContext == "" {
+	profile := profileForFamily(entry.Family)
+	if !profiled || profile.SlotContext == "" {
 		return enginePlan{context: entry.Context}
 	}
 	var capacity, chosen int64
@@ -223,7 +226,7 @@ func (h *Host) contextPlan(entry modelwire.FitEntry, profiled bool) enginePlan {
 // engineWindow is the engine's whole context for plan under the family's
 // slot_context: each divided slot holds an equal share.
 func engineWindow(family string, plan enginePlan) (int64, bool) {
-	if plan.slots <= 0 || engineProfiles[family].SlotContext != slotContextDivided {
+	if plan.slots <= 0 || profileForFamily(family).SlotContext != slotContextDivided {
 		return plan.context, plan.context > 0
 	}
 	if plan.context <= 0 || plan.context > math.MaxInt64/int64(plan.slots) {
@@ -272,7 +275,7 @@ func planArguments(configured []string, entry modelwire.FitEntry, plan enginePla
 		// context: each divided slot holds a share of --ctx-size.
 		window = plan.context
 		if n, err := strconv.Atoi(values["--parallel"]); err == nil && n > 1 && !flags["--kv-unified"] &&
-			engineProfiles[entry.Family].SlotContext == slotContextDivided && window <= math.MaxInt64/int64(n) {
+			profileForFamily(entry.Family).SlotContext == slotContextDivided && window <= math.MaxInt64/int64(n) {
 			window *= int64(n)
 		}
 	}

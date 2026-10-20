@@ -210,14 +210,21 @@ func TestTheEngineRunsInItsProvenFolder(t *testing.T) {
 	}
 }
 
-// The pin is OA's b13171 Windows Vulkan build, and it is the only pin: no
+// The pins are OA's reviewed b13171 Windows Vulkan and Linux CPU builds: no
 // other platform launches an engine.
 func TestThePinnedReleaseIsTheReviewedB13122(t *testing.T) {
 	pin, ok := PinnedEngine("windows", "amd64")
 	if !ok || pin.Release != "b13171-oa.1" {
 		t.Fatalf("windows/amd64 pin = %+v, %v", pin.Release, ok)
 	}
-	for _, platform := range [][2]string{{"linux", "amd64"}, {"darwin", "arm64"}, {"windows", "arm64"}} {
+	linux, ok := PinnedEngine("linux", "amd64")
+	if !ok || linux.Release != "b13171-oa.1" || linux.Review != "research/security-reviews/llama.cpp-b13171-linux-cpu-x64.md" {
+		t.Fatalf("linux/amd64 pin = %+v, %v", linux.Release, ok)
+	}
+	if err := linux.valid(); err != nil {
+		t.Fatal(err)
+	}
+	for _, platform := range [][2]string{{"darwin", "arm64"}, {"windows", "arm64"}} {
 		if _, ok := PinnedEngine(platform[0], platform[1]); ok {
 			t.Fatalf("%s/%s has a pin and no review", platform[0], platform[1])
 		}

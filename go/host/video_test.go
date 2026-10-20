@@ -815,6 +815,7 @@ func TestVideoEngineStopsAfterTheIdleWindow(t *testing.T) {
 // Condition 6: an engine that does not report vid_gen is never ready, and
 // the load is refused with its lease released.
 func TestVideoEngineWithoutVideoModeIsNotReady(t *testing.T) {
+	requireEnginePeer(t)
 	f := newVideoFixture(t, "--fake-mode=img_gen")
 	f.engine.Ready = 500 * time.Millisecond
 	leases := newFakeLeases()

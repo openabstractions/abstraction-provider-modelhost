@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
@@ -73,7 +74,10 @@ func TestChatService(t *testing.T) {
 	}
 	s := &ChatService{Context: ctx, Turn: ChatEngineTurn{Client: engine.ChatEngineClient{Channel: ch}, Model: "m", MaxTokens: 64}, Server: "modelhost"}
 	window, _ := s.GetHistoryWindow()
-	admission, _ := s.Start(wire.RequestV3{Identity: acceptance.RequestIdentity{Key: "k", HistoryEpoch: window.Window.HistoryEpoch, Attempt: 1}, Content: content})
+	request := wire.RequestV3{Identity: acceptance.RequestIdentity{Key: "k", HistoryEpoch: window.Window.HistoryEpoch, Attempt: 1}, Content: content}
+	var kept, released atomic.Int32
+	held := s.Holding(func() func() { kept.Add(1); return func() { released.Add(1) } })
+	admission, _ := held.Start(request)
 	if admission.Outcome != wire.ChatStartOutcomeAccepted {
 		t.Fatalf("start: %+v", admission)
 	}
@@ -84,6 +88,17 @@ func TestChatService(t *testing.T) {
 			t.Fatalf("observe: %+v", page)
 		}
 		events = append(events, page.Events...)
+	}
+	if again, _ := held.Start(request); again.Request != admission.Request {
+		t.Fatalf("a repeated Start answered %+v", again)
+	}
+	if kept.Load() != 1 || released.Load() != 1 {
+		t.Fatalf("an ended turn kept its count %d times and released it %d", kept.Load(), released.Load())
+	}
+	other := request
+	other.Content.Tools = nil
+	if conflict, _ := held.Start(other); conflict.Outcome != wire.ChatStartOutcomeConflict {
+		t.Fatalf("another body under the key answered %+v", conflict)
 	}
 	result := events[len(events)-1].End
 	if result == nil || result.Outcome != wire.ChatResultOutcomeCompleted || *result.FinishReason != wire.FinishReasonToolCalls || *result.Usage.Input != 7 {

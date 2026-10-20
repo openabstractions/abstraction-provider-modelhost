@@ -14,6 +14,7 @@ import (
 
 	identity "github.com/openabstractions/abstraction-identity"
 	"github.com/openabstractions/abstraction-identity/listen"
+	inference "github.com/openabstractions/abstraction-inference/go"
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 	"github.com/openabstractions/abstraction-provider-kit/go/engineproc"
 	"github.com/openabstractions/abstraction-provider-kit/go/providerhost"
@@ -86,7 +87,8 @@ func ListenIPCRelay(r *IPCRelay) error {
 	}
 	// Every frame reaches a generated dispatcher here, or is retimed before
 	// it travels to the engine (relay), so the relay reads timeout_ms.
-	r.listener = listen.Sessions(l, listen.SessionOptions{MaxSessions: 64, Capabilities: listen.CapabilityTimeout})
+	r.listener = listen.Sessions(l, listen.SessionOptions{MaxSessions: 64, Capabilities: listen.CapabilityTimeout,
+		MaxRequest: listen.MaxRequestFrame, Requests: listen.NewRequestTable()})
 	return nil
 }
 
@@ -152,6 +154,9 @@ func (r *IPCRelay) serveCall(parent context.Context, conn listen.Conn) error {
 	if err != nil {
 		return err
 	}
+	if err := call.Weigh(inference.RequestWeight(call.Frame)); err != nil {
+		return err
+	}
 	// The relayed call, the engine's load included, runs until the caller's
 	// timeout_ms, and a caller past it reads no reply.
 	ctx, done := wire.CallContext(callCtx, call.Frame)
@@ -181,7 +186,7 @@ func (r *IPCRelay) serveCall(parent context.Context, conn listen.Conn) error {
 	case service == "abstraction.facade/endpoint@1" || service == "abstraction.facade/endpoint@2":
 		reply, err = wire.DescribeEndpoint(call.Frame, r.Package.Name(), r.Package.Pin.Release, r.described()...)
 	case slices.Contains(r.Package.Contracts(), service):
-		reply, err = r.relay(ctx, service, call.Frame)
+		reply, err = r.relay(ctx, service, call)
 	default:
 		reply, err = wire.ServeEndpoint(call.Frame, r.Package.Name(), r.Package.Pin.Release)
 	}
@@ -209,7 +214,8 @@ func (s readyService) DescribeService() (string, bool, string) { return string(s
 
 // relay loads the engine and exchanges frame with it. A load that fails
 // answers the call with the load's word as an unavailable service error.
-func (r *IPCRelay) relay(ctx context.Context, service string, frame []byte) ([]byte, error) {
+func (r *IPCRelay) relay(ctx context.Context, service string, call *listen.FramedCall) ([]byte, error) {
+	frame := call.Frame
 	r.inFlight.Add(1)
 	defer r.inFlight.Add(-1)
 	client, err := r.ensure(ctx)
@@ -223,7 +229,7 @@ func (r *IPCRelay) relay(ctx context.Context, service string, frame []byte) ([]b
 		if !ok {
 			return serviceRefusal(frame, "engine:unavailable")
 		}
-		return (&wire.ChatV3Dispatcher{Handler: chat}).ExchangeFrame(frame)
+		return (&wire.ChatV3Dispatcher{Handler: chat.Holding(call.KeepRequest)}).ExchangeFrame(frame)
 	}
 	if service == speechContract {
 		dispatcher := &wire.SpeechDispatcher{Handler: &speechRelay{ctx: ctx, client: client, launch: r.Launcher.Process(),
@@ -246,10 +252,49 @@ func (r *IPCRelay) relay(ctx context.Context, service string, frame []byte) ([]b
 	}
 	reply, err := client.ExchangeFrameTimedContext(ctx, plain, func(ms int64) ([]byte, error) { return wire.RetimedFrame(frame, &ms) })
 	if err != nil {
+		if admission, refused := engineRefusal(err); refused {
+			return refusedReply(frame, admission)
+		}
 		return serviceRefusal(frame, "engine:unreachable")
 	}
 	return reply, nil
 }
+
+// engineRefusal reads a request the engine's hop refused for its size before
+// it was dispatched: too large ends as a context overflow, and a full engine
+// as busy. A reply that was too large is no refusal, since the request ran.
+func engineRefusal(err error) (wire.ChatAdmission, bool) {
+	if !errors.Is(err, listen.ErrRequestNotSent) || errors.Is(err, listen.ErrRequestUncertain) {
+		return wire.ChatAdmission{}, false
+	}
+	switch {
+	case errors.Is(err, listen.ErrRequestBusy):
+		retry := int64(1000)
+		return wire.ChatAdmission{Outcome: wire.ChatStartOutcomeUnavailable, Reason: "busy:request_bytes", RetryAfterMs: &retry}, true
+	case errors.Is(err, listen.ErrFrameTooLarge):
+		return wire.ChatAdmission{Outcome: wire.ChatStartOutcomeInvalid, Reason: "upstream:context_length_exceeded:0:0"}, true
+	}
+	return wire.ChatAdmission{}, false
+}
+
+// refusedReply answers frame with the Start refusal a; the engine's other
+// contracts read an unavailable hop.
+func refusedReply(frame []byte, admission wire.ChatAdmission) ([]byte, error) {
+	failed := loadFailed(host.Unavailable)
+	return wire.ServeEndpoint(frame, "modelhost", "",
+		&wire.ChatV3Dispatcher{Handler: startRefused{loadFailed: failed, admission: admission}},
+		&wire.SpeechDispatcher{Handler: loadFailedSpeech{failed}},
+		&wire.ImageDispatcher{Handler: loadFailedImage{failed}},
+		&wire.VideoDispatcher{Handler: loadFailedVideo{failed}})
+}
+
+// startRefused is loadFailed with one Start refusal of its own.
+type startRefused struct {
+	loadFailed
+	admission wire.ChatAdmission
+}
+
+func (w startRefused) Start(wire.RequestV3) (wire.ChatAdmission, error) { return w.admission, nil }
 
 // ensure is the running engine's client, loading it first.
 func (r *IPCRelay) ensure(ctx context.Context) (listen.FrameClient, error) {

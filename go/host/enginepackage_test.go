@@ -74,7 +74,15 @@ func TestBundledPackagesGiveTheReviewedPins(t *testing.T) {
 		video.Review != videoReview || video.Bundle != (EngineBundle{}) || video.CarriesRuntime() || video.Loans {
 		t.Fatalf("video pin %+v", video)
 	}
-	for _, platform := range [][2]string{{"linux", "amd64"}, {"darwin", "arm64"}, {"windows", "arm64"}} {
+	linux, ok := PinnedEngine("linux", "amd64")
+	if !ok || linux.Release != "b13171-oa.1" || linux.Program != "llama-server" || len(linux.Files) != 2 ||
+		linux.Bundle.Name != "llama-b13171-oa.1-linux-cpu-x64.zip" || linux.Review != "research/security-reviews/llama.cpp-b13171-linux-cpu-x64.md" {
+		t.Fatalf("linux chat pin %+v, %v", linux, ok)
+	}
+	if _, ok := PinnedVideoEngine("linux", "amd64"); ok {
+		t.Fatal("a video pin for linux/amd64")
+	}
+	for _, platform := range [][2]string{{"darwin", "arm64"}, {"windows", "arm64"}} {
 		if _, ok := PinnedEngine(platform[0], platform[1]); ok {
 			t.Fatalf("a chat pin for %v", platform)
 		}
@@ -116,8 +124,11 @@ func TestEnginePackageFolderGivesItsPin(t *testing.T) {
 	if err != nil || !ok || !pin.Loans || pin.Release != "b13171-oa.1" {
 		t.Fatalf("pin %+v, %v, %v", pin, ok, err)
 	}
-	if _, ok, err := KitPin(read, engine.KitLlamacpp, chatContract, "linux", "amd64"); ok || err != nil {
-		t.Fatalf("a linux build: %v, %v", ok, err)
+	if linux, ok, err := KitPin(read, engine.KitLlamacpp, chatContract, "linux", "amd64"); !ok || err != nil || linux.Program != "llama-server" {
+		t.Fatalf("the linux build: %+v, %v, %v", linux, ok, err)
+	}
+	if _, ok, err := KitPin(read, engine.KitLlamacpp, chatContract, "darwin", "arm64"); ok || err != nil {
+		t.Fatalf("a darwin build: %v, %v", ok, err)
 	}
 
 	refused := map[string]func(*engine.EngineManifest){

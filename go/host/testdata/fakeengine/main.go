@@ -257,6 +257,32 @@ func main() {
 			Parallel   bool            `json:"parallel_tool_calls"`
 		}
 		json.NewDecoder(r.Body).Decode(&body)
+		var promptText strings.Builder
+		for _, m := range body.Messages {
+			promptText.Write(m.Content)
+		}
+		// Scripted host failures for a retry test: the marker in the prompt
+		// selects the answer.
+		switch {
+		case strings.Contains(promptText.String(), "FAKE_CHAT_429"):
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			fmt.Fprint(w, `{"error":{"message":"rate limited"}}`)
+			return
+		case strings.Contains(promptText.String(), "FAKE_CHAT_503"):
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			fmt.Fprint(w, `{"error":{"message":"unavailable"}}`)
+			return
+		case strings.Contains(promptText.String(), "FAKE_CHAT_STREAM_BREAK"):
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		flusher, _ := w.(http.Flusher)

@@ -144,6 +144,36 @@
         "sha256": "712c1947f4ef41ffcc743e1b63d3eae687946065fd6f3035abf341824dde7309"
       },
       "review": "research/security-reviews/llama.cpp-b13171-win-vulkan-x64.md"
+    },
+    {
+      "os": "linux",
+      "arch": "x64",
+      "backend": "cpu",
+      "program": "llama-server",
+      "files": [
+        {
+          "path": "llama-server",
+          "size": 19175136,
+          "sha256": "78f4af164650bb3988e0d67be463df595bf455e49413e66c4084e6cef1972c89"
+        },
+        {
+          "path": "llama.cpp.txt",
+          "size": 1078,
+          "sha256": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d"
+        }
+      ],
+      "archive": {
+        "name": "llama-b13171-oa.1-linux-cpu-x64.zip",
+        "size": 19176438,
+        "sha256": "8bbfab075497402093d7660fd724cd838c7bcac03a45bbabd5e89217a72ffe4c",
+        "source_commit": "88405c1afe4557e6e90e078650d94d61a3a568aa"
+      },
+      "bundle": {
+        "name": "llama-b13171-oa.1-linux-cpu-x64.zip",
+        "size": 19176438,
+        "sha256": "8bbfab075497402093d7660fd724cd838c7bcac03a45bbabd5e89217a72ffe4c"
+      },
+      "review": "research/security-reviews/llama.cpp-b13171-linux-cpu-x64.md"
     }
   ],
   "parts": [

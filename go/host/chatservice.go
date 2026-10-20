@@ -1,9 +1,9 @@
 package host
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"strconv"
@@ -57,8 +57,11 @@ type ChatService struct {
 // owns its fields.
 type chatOp struct {
 	id, key string
-	body    []byte
+	// body is the SHA-256 of the request without its identity.
+	body [sha256.Size]byte
+	// content is dropped when the turn ends, and release ends its count.
 	content wire.ChatContent
+	release func()
 	events  []wire.ChatEvent
 	// bytes is the part text events holds.
 	bytes   int
@@ -111,6 +114,25 @@ func (s *ChatService) GetHistoryWindow() (wire.ChatHistoryRead, error) {
 // Start admits request, or answers the admission an equal request with the
 // same key and attempt already has.
 func (s *ChatService) Start(request wire.RequestV3) (wire.ChatAdmission, error) {
+	return s.start(request, func() func() { return func() {} })
+}
+
+// Holding is this service for one call whose large request is counted: an
+// accepted turn takes the count over with keep and ends it with its content.
+func (s *ChatService) Holding(keep func() (release func())) wire.ChatV3 {
+	return heldChat{s, keep}
+}
+
+type heldChat struct {
+	*ChatService
+	keep func() func()
+}
+
+func (h heldChat) Start(request wire.RequestV3) (wire.ChatAdmission, error) {
+	return h.start(request, h.keep)
+}
+
+func (s *ChatService) start(request wire.RequestV3, keep func() func()) (wire.ChatAdmission, error) {
 	s.init()
 	refuse := func(outcome wire.ChatStartOutcome, reason string) (wire.ChatAdmission, error) {
 		return wire.ChatAdmission{Outcome: outcome, Reason: reason}, nil
@@ -127,15 +149,18 @@ func (s *ChatService) Start(request wire.RequestV3) (wire.ChatAdmission, error) 
 	case len(request.Content.RequiredExtensions) > 0:
 		return refuse(wire.ChatStartOutcomeUnsupported, "extension:"+request.Content.RequiredExtensions[0])
 	}
-	if _, _, _, _, err := s.Turn.request(request.Content); err != nil {
+	if _, _, _, _, err := s.Turn.request(request.Content); errors.Is(err, errToolCallTooLarge) {
+		return refuse(wire.ChatStartOutcomeUnsupported, toolCallTooLarge)
+	} else if err != nil {
 		return refuse(wire.ChatStartOutcomeUnsupported, "engine:request")
 	}
 	unbound := request
 	unbound.Identity = acceptance.RequestIdentity{}
-	body, err := wire.ToJSON(unbound)
+	encoded, err := wire.ToJSON(unbound)
 	if err != nil {
 		return refuse(wire.ChatStartOutcomeInvalid, "request")
 	}
+	body := sha256.Sum256(encoded)
 	key := request.Identity.Key + "\n" + strconv.FormatInt(request.Identity.Attempt, 10)
 	model := request.Target.Model
 	if model == "" {
@@ -144,7 +169,7 @@ func (s *ChatService) Start(request wire.RequestV3) (wire.ChatAdmission, error) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if op := s.ops[s.byKey[key]]; op != nil {
-		if !bytes.Equal(op.body, body) {
+		if op.body != body {
 			return refuse(wire.ChatStartOutcomeConflict, "body")
 		}
 		return s.admission(op, model), nil
@@ -154,7 +179,7 @@ func (s *ChatService) Start(request wire.RequestV3) (wire.ChatAdmission, error) 
 		return wire.ChatAdmission{Outcome: wire.ChatStartOutcomeExhausted, Reason: "engine:busy", RetryAfterMs: &retry}, nil
 	}
 	s.next++
-	op := &chatOp{id: "chat-" + strconv.FormatInt(s.next, 10), key: key, body: body, content: request.Content}
+	op := &chatOp{id: "chat-" + strconv.FormatInt(s.next, 10), key: key, body: body, content: request.Content, release: keep()}
 	op.ctx, op.cancel = context.WithCancel(s.Context)
 	if s.Idle > 0 {
 		op.idle = time.AfterFunc(s.Idle, op.cancel)
@@ -274,6 +299,8 @@ func (s *ChatService) work() {
 		}
 		s.mu.Lock()
 		op.ended, op.outcome = true, result.Outcome
+		op.content = wire.ChatContent{}
+		op.release()
 		if op.idle != nil {
 			op.idle.Stop()
 		}

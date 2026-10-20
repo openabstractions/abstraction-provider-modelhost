@@ -1,6 +1,7 @@
 package host
 
 import (
+	"bytes"
 	"embed"
 	"encoding/json"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/openabstractions/abstraction-facade/go/programfiles"
 	"github.com/openabstractions/abstraction-provider-kit/go/abstraction/provider/engine"
+	"github.com/openabstractions/abstraction-provider-kit/go/enginebuild"
 	router "github.com/openabstractions/abstraction-router/go"
 )
 
@@ -134,6 +136,12 @@ func profileString(m *engine.EngineManifest, key string) string {
 // ChatOutput is the output token limit the bundled chat engine package's
 // profile states, 0 when it states none.
 func ChatOutput() int64 { return PackageOutput(bundledPackage()[chatPackage]) }
+
+// DecodeEnginePackage decodes oa-engine.json bytes as ReadEnginePackage
+// does; name labels them in errors.
+func DecodeEnginePackage(data []byte, name string) (*engine.EngineManifest, error) {
+	return decodeManifest(bytes.NewReader(data), name)
+}
 
 func decodeManifest(r io.Reader, name string) (*engine.EngineManifest, error) {
 	data, err := io.ReadAll(io.LimitReader(r, int64(engine.MaxManifestBytes)+1))
@@ -274,13 +282,7 @@ func packagePlatform(goos, goarch string) (string, string) {
 	return goos, goarch
 }
 
-func pinFiles(files []engine.PackageFile) []programfiles.File {
-	out := make([]programfiles.File, 0, len(files))
-	for _, f := range files {
-		out = append(out, programfiles.File{Path: f.Path, Size: f.Size, SHA256: f.SHA256})
-	}
-	return out
-}
+func pinFiles(files []engine.PackageFile) []programfiles.File { return enginebuild.Files(files) }
 
 // KitPin is the pin of m's build for goos and goarch when m is a package
 // modelhost launches with kit and serves contract: its binding names kit

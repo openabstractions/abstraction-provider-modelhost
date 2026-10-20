@@ -4,10 +4,14 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
+
+	modelservice "github.com/openabstractions/abstraction-model/go/service"
 )
 
 //go:embed engineprofile.json
@@ -98,14 +102,35 @@ var engineProfiles = func() map[string]engineProfile {
 	return profiles
 }()
 
+var profileFallbackLogged sync.Map
+
+// profileForFamily is the engine profile for family: its own profile, then its
+// catalogue base family's profile, then default. A base name with no profile
+// logs one warning per family and base and uses default.
+func profileForFamily(family string) engineProfile {
+	return profileForFamilyBase(family, modelservice.FamilyBase(family))
+}
+
+func profileForFamilyBase(family, base string) engineProfile {
+	if p, ok := engineProfiles[family]; ok {
+		return p
+	}
+	if base != "" {
+		if p, ok := engineProfiles[base]; ok {
+			return p
+		}
+		if _, logged := profileFallbackLogged.LoadOrStore(family+"\x00"+base, struct{}{}); !logged {
+			slog.Warn("modelhost: engine profile base has no profile; using default", "family", family, "base", base)
+		}
+	}
+	return engineProfiles["default"]
+}
+
 // profileCache is family's cache recipe for configured arguments. resident
 // is the conversation slots its context plan keeps, zero for the engine's
 // automatic slots.
 func profileCache(family string, configured []string, resident int) engineCache {
-	p, ok := engineProfiles[family]
-	if !ok {
-		p = engineProfiles["default"]
-	}
+	p := profileForFamily(family)
 	slots := p.AutoSlots
 	if resident > 0 {
 		slots = resident
