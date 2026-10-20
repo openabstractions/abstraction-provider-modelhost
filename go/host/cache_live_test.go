@@ -10,7 +10,6 @@ import (
 	"math"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -488,19 +487,15 @@ func cacheKnowledgePrivateCommit(ctx context.Context, pid int) (uint64, error) {
 	if runtime.GOOS != "windows" || pid <= 0 {
 		return 0, errors.New("private commit needs this Windows fixture's owned PID")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	// The stock OS process reader samples only the existing owned engine PID.
-	// No profile, module, GPU code or process-control operation is involved.
-	program := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-	command := "[System.Diagnostics.Process]::GetProcessById(" + strconv.Itoa(pid) + ").PrivateMemorySize64.ToString([System.Globalization.CultureInfo]::InvariantCulture)"
-	raw, err := exec.CommandContext(ctx, program, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", command).Output()
-	if err != nil {
-		return 0, fmt.Errorf("owned process private commit: %w", err)
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
-	n, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
-	if err != nil || n == 0 || n > math.MaxInt64 {
-		return 0, fmt.Errorf("invalid private commit %q", raw)
+	n, err := processPrivateCommit(pid)
+	if err != nil {
+		return 0, err
+	}
+	if n == 0 || n > math.MaxInt64 {
+		return 0, fmt.Errorf("invalid private commit %d", n)
 	}
 	return n, nil
 }

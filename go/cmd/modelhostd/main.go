@@ -1367,7 +1367,7 @@ func residencyBorrowing(name string) (lend2.Lending, error) {
 	if runtime.GOOS == "windows" {
 		program += ".exe"
 	}
-	return host.ResidencyBorrowing(address, filepath.Join(filepath.Dir(self), program), 2*time.Minute)
+	return host.ResidencyBorrowing(address, filepath.Join(filepath.Dir(self), program), 0)
 }
 
 // runtimeEndpoint is the endpoint of one of the starting runtime's services:

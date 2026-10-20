@@ -28,14 +28,14 @@ import (
 // (ChatService for chat-engine@1). Every part whose shape takes a loan is
 // lent (IPCEngine.lend): from model residency, or from its file when
 // residency does not lend it.
-func (e *IPCEngine) startOnChannel(hold *programfiles.Hold) (holder.Owned, error) {
+func (e *IPCEngine) startOnChannel(ctx context.Context, hold *programfiles.Hold) (holder.Owned, error) {
 	p := e.opts.Package
 	if _, ok := e.opts.Parts["weights"]; !ok {
 		//unchecked: the hold of a launch refused before it started
 		hold.Release()
 		return nil, refuse(NoEngine, "the engine package %s needs its weights part", p.Name())
 	}
-	parts, loans, err := e.lend(p)
+	parts, loans, err := e.lend(ctx, p)
 	if err != nil {
 		//unchecked: the hold of a launch refused before it started
 		hold.Release()

@@ -111,6 +111,9 @@ type Engine struct {
 	// loadCtx is the load this launch serves, with the caller's deadline:
 	// the borrow of its model waits for the lender within it.
 	loadCtx context.Context
+	// lenderCheck is how often a waiting borrow asks whether its lender
+	// answers; zero is lenderCheckEvery. Tests set it.
+	lenderCheck time.Duration
 	// modelPin is supplied by the content-evidence owner for this launch.
 	modelPin    *programfiles.Placed
 	modelRecord string

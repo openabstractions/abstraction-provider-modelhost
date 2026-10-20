@@ -581,7 +581,7 @@ func (e *IPCEngine) Start(ctx context.Context) (holder.Owned, error) {
 		return nil, refuse(NoEngine, "the engine package %s's installed files: %v", p.Name(), err)
 	}
 	if p.OnChannel() {
-		return e.startOnChannel(hold)
+		return e.startOnChannel(ctx, hold)
 	}
 	parent := e.opts.Sockets
 	if parent == "" {
@@ -602,7 +602,7 @@ func (e *IPCEngine) Start(ctx context.Context) (holder.Owned, error) {
 		return nil, refuse(EngineUnreachable, "%v", err)
 	}
 	cleanup = func() error { return errors.Join(endpoint.Close(), hold.Release(), dir.Remove()) }
-	parts, loans, err := e.lend(p)
+	parts, loans, err := e.lend(ctx, p)
 	if err != nil {
 		e.report(errors.Join(endpoint.Handed(), cleanup()))
 		return nil, err
@@ -692,7 +692,7 @@ func (e *IPCEngine) cleanLaunch(launch *ipcLaunch, exited <-chan struct{}, clean
 // loan and whose source names a model is borrowed from residency. A part
 // whose shape takes path, or whose loan fails with a path to fall back to,
 // is its path. A failed loan is reported. On error nothing stays open.
-func (e *IPCEngine) lend(p *IPCPackage) (map[string]string, []*engineLoan, error) {
+func (e *IPCEngine) lend(ctx context.Context, p *IPCPackage) (map[string]string, []*engineLoan, error) {
 	parts := map[string]string{}
 	var loans []*engineLoan
 	ended := newLoanEnded()
@@ -703,7 +703,7 @@ func (e *IPCEngine) lend(p *IPCPackage) (map[string]string, []*engineLoan, error
 		return nil, nil, err
 	}
 	if e.opts.Set != "" {
-		lent, err := e.lendSet(p, ended)
+		lent, err := e.lendSet(ctx, p, ended)
 		if err != nil {
 			e.report(fmt.Errorf("the engine package %s's set is read from its files: %w", p.Name(), err))
 		}
@@ -721,12 +721,15 @@ func (e *IPCEngine) lend(p *IPCPackage) (map[string]string, []*engineLoan, error
 			return fail(refuse(NoEngine, "the engine package %s declares no %s part", p.Name(), role))
 		}
 		if accepts, devices := loanDeliveries(shape); source.Model != "" && e.opts.Borrowing != nil && len(accepts) > 0 {
-			l, err := borrowPart(e.opts.Borrowing, source.Model, p.Name()+" "+role, accepts, devices, ended, e.report)
+			lender, _, stop := watchedLending(e.opts.Borrowing, ctx, 0, nil)
+			l, err := borrowPart(lender, source.Model, p.Name()+" "+role, accepts, devices, ended, e.report)
 			if err == nil {
+				stop()
 				loans = append(loans, l)
 				parts[role] = l.argument
 				continue
 			}
+			stop()
 			if source.Path == "" || errors.Is(err, errBorrowRefused) {
 				return fail(refuse(NoEngine, "the engine package %s's %s part: %v", p.Name(), role, err))
 			}
@@ -742,7 +745,7 @@ func (e *IPCEngine) lend(p *IPCPackage) (map[string]string, []*engineLoan, error
 
 // lendSet borrows the set's manifest once and gives each of the package's
 // mapping parts that the set lists its own document of the loan.
-func (e *IPCEngine) lendSet(p *IPCPackage, ended *loanEnded) (map[string]*engineLoan, error) {
+func (e *IPCEngine) lendSet(ctx context.Context, p *IPCPackage, ended *loanEnded) (map[string]*engineLoan, error) {
 	if e.opts.Borrowing == nil {
 		return nil, errors.New("model residency is not installed beside the model host")
 	}
@@ -763,7 +766,9 @@ func (e *IPCEngine) lendSet(p *IPCPackage, ended *loanEnded) (map[string]*engine
 		_, size := utf8.DecodeLastRuneInString(launch)
 		launch = launch[:len(launch)-size]
 	}
-	result, err := e.opts.Borrowing.Lend("", e.opts.Set, launch, []lend2.Delivery{lend2.DeliveryMapping}, nil, "")
+	lender, _, stop := watchedLending(e.opts.Borrowing, ctx, 0, nil)
+	defer stop()
+	result, err := lender.Lend("", e.opts.Set, launch, []lend2.Delivery{lend2.DeliveryMapping}, nil, "")
 	if err != nil {
 		return nil, fmt.Errorf("borrow %s: %w", e.opts.Set, err)
 	}

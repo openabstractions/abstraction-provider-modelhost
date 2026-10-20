@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -22,7 +23,9 @@ import (
 // ResidencyBorrowing is model residency's loan@1 service (storage's generated
 // Borrowing, abstraction.storage/loan@1; STO-N3) on endpoint, trusted only
 // when the server is program, run by this account. Handles it lends arrive
-// in this process, duplicated there by the lender (KIT-MR5).
+// in this process, duplicated there by the lender (KIT-MR5). A zero
+// timeout leaves a call without a deadline of its own; its context, or a
+// watchedLending, ends it.
 func ResidencyBorrowing(endpoint, program string, timeout time.Duration) (lend2.Lending, error) {
 	principal, err := identity.Self()
 	if err != nil {
@@ -61,6 +64,76 @@ func (r residencyLending) LendWithGiveUpAfter(store, object, program string, acc
 		return lend2.LendResult{}, lend2.DispatchError("unknown_field")
 	}
 	return r.LendingClient.WithDescription(lendDescription(d)).LendWithGiveUpAfter(store, object, program, accepts, devices, resourceLease, giveUpAfter)
+}
+
+// Alive asks the lender's Describe under ctx; an error is a lender that
+// does not answer.
+func (r residencyLending) Alive(ctx context.Context) error {
+	_, err := r.describe(ctx)
+	return err
+}
+
+// lenderCheckEvery is how often a waiting borrow asks whether its lender
+// still answers; a lender that misses lenderMisses answers in a row has
+// stopped working on the borrow.
+const (
+	lenderCheckEvery = 15 * time.Second
+	lenderMisses     = 2
+)
+
+// errLenderSilent ends a borrow whose lender no longer answers.
+var errLenderSilent = errors.New("the lender no longer answers")
+
+// watchedLending is lender sending each call under parent, for as long as
+// the lender answers its Describe: a lender that misses lenderMisses checks
+// in a row, every check apart, ends the call with errLenderSilent. A
+// lender that closes the connection ends the call itself. stop ends the
+// watch. ctx is the calls' context.
+func watchedLending(lender lend2.Lending, parent context.Context, every time.Duration, record func(string, ...slog.Attr)) (lend2.Lending, context.Context, func()) {
+	ctx, cancel := context.WithCancelCause(parent)
+	every = cmp.Or(every, lenderCheckEvery)
+	if alive, ok := lender.(interface{ Alive(context.Context) error }); ok {
+		go func() {
+			misses := 0
+			tick := time.NewTicker(every)
+			defer tick.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-tick.C:
+				}
+				check, done := context.WithTimeout(ctx, every)
+				err := alive.Alive(check)
+				done()
+				if ctx.Err() != nil {
+					return
+				}
+				if err == nil {
+					misses = 0
+					continue
+				}
+				if misses++; misses >= lenderMisses {
+					if record != nil {
+						record("the model lender no longer answers; the borrow ends", slog.String("error", err.Error()))
+					}
+					cancel(errLenderSilent)
+					return
+				}
+			}
+		}()
+	}
+	switch dated := lender.(type) {
+	case interface {
+		ContextLending(context.Context) lend2.Lending
+	}:
+		lender = dated.ContextLending(ctx)
+	case interface {
+		WithContext(context.Context) *lend2.LendingClient
+	}:
+		lender = dated.WithContext(ctx)
+	}
+	return lender, ctx, func() { cancel(nil) }
 }
 
 // lendDescription is d in lend@2's words, as WithDescription reads it.
@@ -187,33 +260,12 @@ func (e Engine) borrow(model, alias, lease string) (*engineLoan, error) {
 		_, size := utf8.DecodeLastRuneInString(launch)
 		launch = launch[:len(launch)-size]
 	}
-	lender := e.Borrowing
-	if dated, ok := lender.(interface {
-		ContextLending(context.Context) lend2.Lending
-	}); ok && e.loadCtx != nil {
-		ctx := e.loadCtx
-		if _, ok := ctx.Deadline(); !ok {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, cmp.Or(e.Ready, DefaultReady))
-			defer cancel()
-		}
-		lender = dated.ContextLending(ctx)
-	} else if dated, ok := lender.(interface {
-		WithContext(context.Context) *lend2.LendingClient
-	}); ok && e.loadCtx != nil {
-		// The borrow waits for the lender's fill as long as the load's
-		// caller waits; a load with no deadline of its own waits as long as
-		// it waits for its engine. A caller who stops waiting ends the
-		// call, and the lender stops a fill nobody waits for, so the engine
-		// and the lender never both read the model file.
-		ctx := e.loadCtx
-		if _, ok := ctx.Deadline(); !ok {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, cmp.Or(e.Ready, DefaultReady))
-			defer cancel()
-		}
-		lender = dated.WithContext(ctx)
-	}
+	// The borrow waits for the lender's fill as long as the load waits and
+	// the lender answers. A caller who stops waiting ends the call, and the
+	// lender stops a fill nobody waits for, so the engine and the lender
+	// never both hold the model.
+	lender, watched, stop := watchedLending(e.Borrowing, e.loadCtx, e.lenderCheck, e.record)
+	defer stop()
 	// A build that waits on ready pipes takes its device parts as promises,
 	// listed before device.
 	accepts := []lend2.Delivery{lend2.DeliveryMapping, lend2.DeliveryDevice}
@@ -222,6 +274,9 @@ func (e Engine) borrow(model, alias, lease string) (*engineLoan, error) {
 	}
 	result, err := lendFor(lender, e.Preparation, model, launch, accepts, lease)
 	if err != nil {
+		if errors.Is(context.Cause(watched), errLenderSilent) {
+			err = fmt.Errorf("%w: %w", errLenderSilent, err)
+		}
 		return nil, fmt.Errorf("modelhost: borrow %s: %w", model, err)
 	}
 	if result.Outcome != lend2.LendOutcomeLent || result.Loan == nil {

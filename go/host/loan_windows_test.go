@@ -327,7 +327,7 @@ func TestALoanOfOtherBytesThanThePinIsGivenBack(t *testing.T) {
 		"another length": {"sha256:" + pinned, 8192},
 	} {
 		fake, handles, leaseReader := lend(c.digest, c.length)
-		e := Engine{Pin: EnginePin{Loans: true}, Borrowing: fake, modelPin: pin}
+		e := Engine{Pin: EnginePin{Loans: true}, Borrowing: fake, loadCtx: t.Context(), modelPin: pin}
 		lent, err := e.borrow(loanModel, "chat", "")
 		if err == nil || errors.Is(err, errNoLoan) {
 			t.Fatalf("%s: borrow = %+v, %v; want the loan given back", name, lent, err)
@@ -341,7 +341,7 @@ func TestALoanOfOtherBytesThanThePinIsGivenBack(t *testing.T) {
 	}
 	fake, _, leaseReader := lend("sha256:"+pinned, 4096)
 	defer windows.CloseHandle(leaseReader)
-	e := Engine{Pin: EnginePin{Loans: true}, Borrowing: fake, modelPin: pin}
+	e := Engine{Pin: EnginePin{Loans: true}, Borrowing: fake, loadCtx: t.Context(), modelPin: pin}
 	lent, err := e.borrow(loanModel, "chat", "")
 	if err != nil {
 		t.Fatalf("a loan of the pinned bytes: %v", err)

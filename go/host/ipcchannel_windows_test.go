@@ -27,7 +27,7 @@ func TestRefusedLoanHasNoFileFallback(t *testing.T) {
 	p := &IPCPackage{Manifest: &engine.EngineManifest{Name: "p", Parts: []engine.PartShape{{Role: "weights", Loans: []engine.LoanKind{engine.LoanKindMapping}}}}}
 	e := &IPCEngine{opts: IPCEngineOptions{Package: p, Borrowing: refusingResidency{},
 		Parts: map[string]PartSource{"weights": {Model: "m", Path: filepath.Join(t.TempDir(), "model.gguf")}}}}
-	if _, _, err := e.lend(p); err == nil || WordOf(err) != NoEngine {
+	if _, _, err := e.lend(t.Context(), p); err == nil || WordOf(err) != NoEngine {
 		t.Fatalf("a refused loan: %v", err)
 	}
 }
@@ -87,7 +87,7 @@ func TestSetLoanEndsAfterItsLastDocument(t *testing.T) {
 	e := &IPCEngine{opts: IPCEngineOptions{Package: p, Set: "manifest-1",
 		Borrowing: setResidency{t: t, files: files, lease: writer},
 		Parts:     map[string]PartSource{"diffusion_model": {}, "text_encoder": {}, "vae": {}}}}
-	parts, loans, err := e.lend(p)
+	parts, loans, err := e.lend(t.Context(), p)
 	if err != nil {
 		t.Fatal(err)
 	}

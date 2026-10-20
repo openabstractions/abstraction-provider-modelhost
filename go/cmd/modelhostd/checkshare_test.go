@@ -93,7 +93,17 @@ func standInRuntime(t *testing.T, name string) string {
 // check-share leases only from the runtime process its starter named, never
 // from the account's installed runtime however its endpoint is written, and
 // only a device resource.
+// requirePeerBinding skips a test whose runtime must bind the connecting
+// process when this machine has no primitive to bind one.
+func requirePeerBinding(t *testing.T) {
+	t.Helper()
+	if limits := identity.Ceiling(); !limits.Bindable {
+		t.Skip("not run: this machine binds no peer to a connection: " + limits.Binding)
+	}
+}
+
 func TestCheckShareLeasesOnlyFromTheNamedScratchRuntime(t *testing.T) {
+	requirePeerBinding(t)
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -158,6 +168,7 @@ func TestCheckShareLeasesOnlyFromTheNamedScratchRuntime(t *testing.T) {
 // the engine installer declares. Its check passes and the package reaches
 // its install.
 func TestServePackageLeasesFromTheInstalledRuntimeThatStartedIt(t *testing.T) {
+	requirePeerBinding(t)
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

@@ -56,7 +56,7 @@ func TestALaunchBorrowsOnlyForAnEngineThatTakesLoans(t *testing.T) {
 	}
 	for name, change := range cases {
 		fake := &fakeBorrowing{}
-		e := Engine{Pin: EnginePin{Loans: true}, Borrowing: fake}
+		e := Engine{Pin: EnginePin{Loans: true}, Borrowing: fake, loadCtx: t.Context()}
 		model := loanModel
 		change(&e, &model)
 		if _, err := e.borrow(model, "chat", ""); !errors.Is(err, errNoLoan) || len(fake.calls) != 0 {
@@ -69,7 +69,7 @@ func TestALaunchBorrowsOnlyForAnEngineThatTakesLoans(t *testing.T) {
 // launch records before reading the model file (fail open).
 func TestARefusedBorrowNamesItsOutcome(t *testing.T) {
 	refused := &fakeBorrowing{result: lend2.LendResult{Outcome: lend2.LendOutcomeUnavailable, Detail: "loan limit: 8 loans of this model in force"}}
-	e := Engine{Pin: EnginePin{Loans: true}, Borrowing: refused}
+	e := Engine{Pin: EnginePin{Loans: true}, Borrowing: refused, loadCtx: t.Context()}
 	_, err := e.borrow(loanModel, "chat", "")
 	if err == nil || errors.Is(err, errNoLoan) || !strings.Contains(err.Error(), "unavailable: loan limit") {
 		t.Fatalf("borrow = %v", err)
@@ -93,7 +93,7 @@ func TestARefusedBorrowNamesItsOutcome(t *testing.T) {
 // (KIT-MR14).
 func TestABorrowAcceptsDevicePartsAndNamesTheEnginesLease(t *testing.T) {
 	fake := &fakeBorrowing{result: lend2.LendResult{Outcome: lend2.LendOutcomeUnavailable}}
-	e := Engine{Pin: EnginePin{Loans: true}, Borrowing: fake}
+	e := Engine{Pin: EnginePin{Loans: true}, Borrowing: fake, loadCtx: t.Context()}
 	if _, err := e.borrow(loanModel, "chat", "lease-7"); err == nil {
 		t.Fatal("a refused borrow prepared a loan")
 	}
@@ -200,7 +200,7 @@ func TestALoadedModelSaysWhetherOAOrTheEngineLoadedIt(t *testing.T) {
 		"refused":           {func(e *Engine, _ *string) { e.Borrowing.(*fakeBorrowing).err = errors.New("pipe closed") }, "OA could not lend the model: borrow " + loanModel + ": pipe closed"},
 	}
 	for name, c := range cases {
-		e := Engine{Pin: EnginePin{Loans: true}, Borrowing: &fakeBorrowing{}}
+		e := Engine{Pin: EnginePin{Loans: true}, Borrowing: &fakeBorrowing{}, loadCtx: t.Context()}
 		model := loanModel
 		c.change(&e, &model)
 		lent, err := e.borrow(model, "chat", "")

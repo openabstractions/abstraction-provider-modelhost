@@ -836,12 +836,15 @@ func (b *freeBook) freeCalls() int { b.mu.Lock(); defer b.mu.Unlock(); return b.
 
 func freeHost(t *testing.T, book *freeBook, adjust func(*Options)) *Host {
 	t.Helper()
-	return composed(t, book.fakeLeases, func(o *Options) {
+	h := composed(t, book.fakeLeases, func(o *Options) {
 		o.Leases = book
 		if adjust != nil {
 			adjust(o)
 		}
 	})
+	// The test decides the power supply; this PC's own may be its battery.
+	h.prep.onBattery = func() bool { return false }
+	return h
 }
 
 // MODELHOST-W2 (resource RES-L6): a preload's load goes through the

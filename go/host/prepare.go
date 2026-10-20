@@ -522,6 +522,14 @@ func (h *Host) keepHolding(name string, p *Process) {
 	if model == "" || lender == nil {
 		return
 	}
+	h.loadMu.Lock()
+	ctx := h.loadCtx
+	h.loadMu.Unlock()
+	if ctx == nil {
+		return
+	}
+	lender, _, stop := watchedLending(lender, ctx, h.options.Engine.lenderCheck, h.options.Engine.record)
+	defer stop()
 	result, err := lendFor(lender, false, model, "llama-server "+name, []lend2.Delivery{lend2.DeliveryMapping}, "")
 	if err == nil && result.Outcome != lend2.LendOutcomeLent {
 		err = fmt.Errorf("%s: %s", result.Outcome, result.Detail)
