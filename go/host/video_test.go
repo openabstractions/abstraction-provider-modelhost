@@ -37,6 +37,7 @@ import (
 )
 
 func TestVideoTransportDiagnosticIsInformationalAndPinned(t *testing.T) {
+	skipElevatedInstall(t)
 	var log bytes.Buffer
 	e := VideoEngine{Pin: reviewedVideoPin(), logger: slog.New(slog.NewJSONHandler(&log, nil))}
 	e.logTransport(e.publisher(), videoSampled, errors.New("OA's sd-server build is not installed"))

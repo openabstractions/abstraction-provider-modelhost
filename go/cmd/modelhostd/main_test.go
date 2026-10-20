@@ -409,6 +409,7 @@ func TestEngineInstallSelectsOneArchiveSource(t *testing.T) {
 }
 
 func TestEngineInstallRefusesAnUnpinnedBundle(t *testing.T) {
+	skipElevatedInstall(t)
 	bundle := filepath.Join(t.TempDir(), "llama-b10825-oa-win-vulkan-x64.zip")
 	if err := os.WriteFile(bundle, []byte("wrong bundle"), 0o600); err != nil {
 		t.Fatal(err)

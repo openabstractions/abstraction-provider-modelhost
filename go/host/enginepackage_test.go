@@ -283,6 +283,7 @@ func testSdcppPackagePin(t testing.TB, name string, program programfiles.File) E
 // run on a computer of that family. The targets are the package's data,
 // read through the production manifest reader.
 func TestEnginePackageTargetsRefuseAnotherGPUFamilyBeforeLaunch(t *testing.T) {
+	skipElevatedInstall(t)
 	m, err := engine.Decode(engine.Encode(bundledPackage()[chatPackage]))
 	if err != nil {
 		t.Fatal(err)

@@ -387,6 +387,7 @@ var testEntries = map[string]string{"llama-server.exe": "server", "ggml.dll": "l
 // Install stages the kept entries of the pinned archive and nothing else,
 // then proves and records the folder.
 func TestInstallEngineStagesOnlyThePinnedFiles(t *testing.T) {
+	skipElevatedInstall(t)
 	archive, pin := testArchive(t, testEntries, "llama-server.exe", "ggml.dll")
 	dir := filepath.Join(t.TempDir(), "engine")
 	record := filepath.Join(testRecordState(t, t.TempDir()), "engine.files")
@@ -411,6 +412,7 @@ func TestInstallEngineStagesOnlyThePinnedFiles(t *testing.T) {
 }
 
 func TestInstallBundledEngineProvesInputEvenWhenFolderAlreadyMatches(t *testing.T) {
+	skipElevatedInstall(t)
 	_, pin := testArchive(t, testEntries, "llama-server.exe", "ggml.dll")
 	bundle := testBundle(t, &pin, testBundleFiles()...)
 	dir := filepath.Join(t.TempDir(), "engine")
@@ -446,6 +448,7 @@ func TestInstallBundledEngineProvesInputEvenWhenFolderAlreadyMatches(t *testing.
 // that carries it; installing the new bundle restages it and the engine then
 // proves (review B2: without Replace the kit refused the full folder).
 func TestInstallBundledEngineRestagesAFolderFromTheEarlierPin(t *testing.T) {
+	skipElevatedInstall(t)
 	_, old := testArchive(t, testEntries, "llama-server.exe", "ggml.dll")
 	oldBundle := testBundle(t, &old, testBundleFiles()...)
 	dir := filepath.Join(t.TempDir(), "engine")
@@ -508,6 +511,7 @@ func TestInstallBundledEngineRefusesNonExactMembers(t *testing.T) {
 }
 
 func TestBundledEnginePinNamesOnlyABasename(t *testing.T) {
+	skipElevatedInstall(t)
 	_, pin := testArchive(t, testEntries, "llama-server.exe", "ggml.dll")
 	bundle := testBundle(t, &pin, testBundleFiles()...)
 	pin.Bundle.Name = "../bundle.zip"
@@ -523,6 +527,7 @@ func TestBundledEnginePinNamesOnlyABasename(t *testing.T) {
 // anything, and an entry whose bytes differ from the pin, and leaves nothing
 // of its own behind.
 func TestInstallEngineRefusesAnythingOutsideThePin(t *testing.T) {
+	skipElevatedInstall(t)
 	v := programfiles.NewVerifier(programfiles.Options{ACL: openACL{}})
 	record := filepath.Join(t.TempDir(), "engine.files")
 	t.Run("another archive", func(t *testing.T) {
@@ -573,6 +578,7 @@ func TestCheckEngineRefusesAnUnpinnedProgram(t *testing.T) {
 
 // RecordedEngine accepts only the folder the record names.
 func TestRecordedEngineNamesOnlyTheInstalledFolder(t *testing.T) {
+	skipElevatedInstall(t)
 	archive, pin := testArchive(t, testEntries, "llama-server.exe", "ggml.dll")
 	dir := filepath.Join(t.TempDir(), "engine")
 	record := filepath.Join(testRecordState(t, t.TempDir()), "engine.files")

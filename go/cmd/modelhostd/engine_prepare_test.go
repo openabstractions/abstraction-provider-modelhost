@@ -25,6 +25,7 @@ import (
 // Exercise the startup preparation with real pinned archive staging and tree
 // verification, without starting an engine or changing the user's cache.
 func TestServePreparationRestagesEarlier24FilePin(t *testing.T) {
+	skipElevatedInstall(t)
 	for _, variant := range []string{"upgrade", "missing", "missing-parent", "missing-unrecorded", "missing-bad-bundle", "missing-foreign-record", "missing-linked-declaration", "foreign", "unrecorded", "held", "unreadable", "bad-bundle"} {
 		t.Run(variant, func(t *testing.T) {
 			if strings.HasPrefix(variant, "missing") && (runtime.GOOS != "windows" || runtime.GOARCH != "amd64") {
@@ -189,6 +190,7 @@ func TestServePreparationCustomObservation(t *testing.T) {
 }
 
 func TestServePreparationLeavesEarlierAttemptsForSetup(t *testing.T) {
+	skipElevatedInstall(t)
 	for _, suffix := range []string{".kept-fixture", ".partial-fixture"} {
 		t.Run(suffix, func(t *testing.T) {
 			ctx := t.Context()

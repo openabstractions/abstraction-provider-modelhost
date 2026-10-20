@@ -63,6 +63,7 @@ func TestVideoMemoryLimitDefault(t *testing.T) {
 // stable-diffusion.cpp release and writes no folder for it (video addendum
 // condition 1).
 func TestVideoEngineInstallRefusesAnUnpinnedArchive(t *testing.T) {
+	skipElevatedInstall(t)
 	archive := filepath.Join(t.TempDir(), "sd-master-462d675-bin-win-vulkan-x64.zip")
 	if err := os.WriteFile(archive, []byte("not the release"), 0o600); err != nil {
 		t.Fatal(err)

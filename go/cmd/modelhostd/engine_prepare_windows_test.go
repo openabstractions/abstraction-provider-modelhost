@@ -150,6 +150,7 @@ func TestServePreparationRefusedArchiveInstallerKeepsMatchingEngine(t *testing.T
 // start sets the read-only ACL again when every file proves, and only a file
 // that differs from the pin, with no bundled copy to replace it, refuses.
 func TestServePreparationRelocksUnlockedEngine(t *testing.T) {
+	skipElevatedInstall(t)
 	for _, variant := range []string{"good-files", "bad-file", "bad-file-bundled"} {
 		t.Run(variant, func(t *testing.T) {
 			cache, state, tools := t.TempDir(), t.TempDir(), t.TempDir()
@@ -228,6 +229,7 @@ func TestServePreparationRelocksUnlockedEngine(t *testing.T) {
 }
 
 func TestMissingEngineRestoreKeepsLegacySiblings(t *testing.T) {
+	skipElevatedInstall(t)
 	ctx := t.Context()
 	cache, state, tools := t.TempDir(), t.TempDir(), t.TempDir()
 	pin := host.EnginePin{Release: "b10825", Program: "llama-server.exe"}
@@ -276,6 +278,7 @@ func TestMissingEngineRestoreKeepsLegacySiblings(t *testing.T) {
 // its own folder and launches it from there; the earlier folder stays as it
 // is and keeps refusing against the new pin.
 func TestServeStartupStagesUpgradedEngineInPinFolder(t *testing.T) {
+	skipElevatedInstall(t)
 	ctx := t.Context()
 	cache, state, tools := t.TempDir(), t.TempDir(), t.TempDir()
 	files := programfiles.NewVerifier(programfiles.Options{})

@@ -58,6 +58,7 @@ func stagedVideoEngine(t *testing.T) host.VideoEngine {
 // for each of set's files, under its name and role, pinned by the stand-in's
 // size and digest; the rest of the set's row is kept.
 func stagedVideoEngineFor(t *testing.T, set host.ModelSet) host.VideoEngine {
+	skipElevatedInstall(t)
 	t.Helper()
 	// Placed model paths follow no symbolic link (INF-F7); macOS's
 	// temporary folder is under one.
